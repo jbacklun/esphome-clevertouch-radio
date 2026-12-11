@@ -1,0 +1,119 @@
+# A radio node for clevertouch_radio: an extra ESP32 + CC1101 for radiators the
+# main ESP (the "master", example/radiator-controller.yaml) doesn't hear well.
+#
+# A node knows nothing about radiators: it forwards every packet it hears to the
+# master over the home network, and transmits what the master tells it to. The
+# master sends to each radiator via whichever radio hears it best (its own or a
+# node's). The radiators, schedules and all their entities stay on the master.
+#
+# On the master, add under clevertouch_radio:
+#   nodes:
+#     key: !secret clevertouch_key
+#
+# Needs a secrets.yaml next to this file with: wifi_ssid, wifi_password,
+# api_key, ap_password and clevertouch_key (the same key as the master's: any
+# text of at least 8 characters, e.g. 20 random letters and digits).
+#
+# Wiring and placement as for the master (see its file): mount it high, near
+# the radiators it is for.
+
+esphome:
+  name: radiator-node-1
+  friendly_name: Radiator node 1
+
+esp32:
+  variant: esp32
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+  # The master's answers must reach the radiators within a few hundred ms: no
+  # Wi-Fi power saving (it can delay messages by 100 ms or more). Set this on
+  # the master too.
+  power_save_mode: none
+  ap:
+    ssid: Radiator-Node-1 Fallback
+    password: !secret ap_password
+
+captive_portal:
+
+external_components:
+  - source: github://jbacklun/esphome-clevertouch-radio
+    components: [clevertouch_radio]
+
+# Not used by the node itself, but the component needs a time source.
+time:
+  - platform: sntp
+    id: sntp_time
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+  miso_pin: GPIO19
+
+# Exactly as on the master (copy it from there): the radio settings the
+# radiators use. The node calibrates its own frequency from the radiators it
+# hears.
+cc1101:
+  id: radio
+  cs_pin: GPIO5
+  gdo0_pin: GPIO4
+  frequency: 868.30MHz
+  modulation_type: GFSK
+  symbol_rate: 38383
+  fsk_deviation: 19kHz
+  filter_bandwidth: 203kHz
+  channel: 0
+  packet_mode: true
+  packet_length: 0
+  crc_enable: true
+  whitening: false
+  sync_mode: 30/32
+  sync1: 0xD3
+  sync0: 0x91
+  num_preamble: 2
+  magn_target: 33dB
+  max_lna_gain: Default
+  max_dvga_gain: "-1"
+  lna_priority: true
+  carrier_sense_rel_thr: Default
+  carrier_sense_abs_thr: 0
+  hyst_level: Medium
+  wait_time: "16"
+  freeze: Default
+  filter_length_fsk_msk: "16"
+  foc_bs_cs_gate: false
+  foc_pre_k: 3K
+  foc_post_k: K/2
+  foc_limit: BW/4
+  bs_pre_ki: 2KI
+  bs_pre_kp: 3KP
+  bs_post_ki: KI/2
+  bs_post_kp: KP
+  bs_limit: Disabled
+
+clevertouch_radio:
+  node:
+    key: !secret clevertouch_key
+    # The node finds the master by itself (UDP broadcast on port 52868). Only
+    # if broadcasts don't get through your network, give the master's address:
+    # master: 192.168.1.20
+    # port: 52868                     # if changed, the same on the master
+  # Its entities: "Controller status" (e.g. "node of master 192.168.1.20"),
+  # "Frequency correction" and "Recalibrate frequency". Rename them like any
+  # ESPHome entity, e.g.:
+  # status:
+  #   name: Node status

@@ -1,18 +1,20 @@
 ---
 name: New device
-about: A CleverTouch / Touch E3 device that isn't supported yet (another radiator type, thermostat, floor heating, ...)
+about: A Touch E3 / Watts Vision device that isn't supported yet (another radiator type, thermostat, receiver, floor heating, ...)
 labels: new device
 ---
 
 **The device**
 - Brand and model (and a photo of its label, if you can):
-- What it is (radiator, floor heating thermostat, receiver, ...):
-- Does an E3 control it now?
+- What it is (radiator, thermostat, receiver, floor heating, ...):
+- What controls it now (Touch E3, Watts Vision central unit BT-CT02 / BT-CT03, nothing):
 
 **What you did**
-With "Control radiators" **off** (the ESP then only listens), and the E3
-running, change the device's settings from the E3 for a few minutes. List what
-you changed and at what time:
+With the ESP only listening (no `radiators:` in the YAML, or "Control
+radiators" **off**) and your controller running as usual, change the device's
+settings for a few minutes, on the device itself and from the controller or its
+app. If you can, also pair a device to your controller while the ESP listens.
+List what you did and at what time:
 
 - hh:mm:ss  ...
 

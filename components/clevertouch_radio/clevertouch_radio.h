@@ -19,6 +19,7 @@
 #include "esphome/components/time/real_time_clock.h"
 
 #include "clevertouch_logic.h"
+#include "clevertouch_net.h"
 
 namespace esphome::clevertouch_radio {
 
@@ -55,10 +56,23 @@ struct OverrideStore {
   uint32_t sched_hash;  // of the schedule it belongs to
 } __attribute__((packed));
 
-// A timer set on the radiator, kept over a reboot.
+// A timer (a boost from Home Assistant, or one set on the radiator), kept over a reboot.
 struct TimerStore {
   uint32_t end;   // UTC, s; 0 = none
   uint8_t level;  // as SchedulePoint::level
+} __attribute__((packed));
+
+// The boost preset's settings (its own key: RadiatorStore's layout stays as it was).
+struct BoostStore {
+  uint16_t set;      // 0.1 F
+  uint16_t minutes;  // how long
+  uint8_t valid;
+} __attribute__((packed));
+
+// The controller a radiator reports to (its own key, as above).
+struct CtrlStore {
+  uint32_t radio_id;  // the radiator it was learned from
+  uint32_t ctrl_id;
 } __attribute__((packed));
 
 // The schedule of one weekday (0 = Monday).
@@ -84,9 +98,17 @@ class ClevertouchLimitSelect : public select::Select {
   ClevertouchRadiator *radiator_{nullptr};
 };
 
-// Comfort / eco (reduced) / away (frost protection) temperature, settable without
-// switching the radiator to that preset; and the room temperature offset.
-enum TempKind : uint8_t { TEMP_COMFORT = 0, TEMP_REDUCED = 1, TEMP_FROST = 2, TEMP_OFFSET = 3 };
+// Comfort / eco (reduced) / away (frost protection) / boost temperature, settable
+// without switching the radiator to that preset; the room temperature offset; and
+// how long a boost lasts (minutes).
+enum TempKind : uint8_t {
+  TEMP_COMFORT = 0,
+  TEMP_REDUCED = 1,
+  TEMP_FROST = 2,
+  TEMP_OFFSET = 3,
+  TEMP_BOOST = 4,
+  BOOST_TIME = 5
+};
 
 class ClevertouchTempNumber : public number::Number {
  public:
@@ -132,6 +154,26 @@ class ClevertouchRecalButton : public button::Button {
   ClevertouchHub *hub_{nullptr};
 };
 
+// Optional: makes every radiator with a radio ID report now.
+class ClevertouchPollButton : public button::Button {
+ public:
+  void set_hub(ClevertouchHub *h) { this->hub_ = h; }
+
+ protected:
+  void press_action() override;
+  ClevertouchHub *hub_{nullptr};
+};
+
+// "Poll interval": a radiator not heard for this many seconds is polled (0 = off).
+class ClevertouchPollIntervalNumber : public number::Number {
+ public:
+  void set_hub(ClevertouchHub *h) { this->hub_ = h; }
+
+ protected:
+  void control(float value) override;
+  ClevertouchHub *hub_{nullptr};
+};
+
 class ClevertouchControlSwitch : public switch_::Switch {
  protected:
   void write_state(bool state) override { this->publish_state(state); }
@@ -152,6 +194,10 @@ class ClevertouchRadiator : public climate::Climate {
     this->default_reduced_ = reduced;
     this->default_frost_ = frost;
   }
+  void set_default_boost(float c, uint16_t minutes) {
+    this->default_boost_ = c;
+    this->default_boost_minutes_ = minutes;
+  }
   void set_room_sensor(sensor::Sensor *s) { this->room_sensor_ = s; }
   void set_power_sensor(sensor::Sensor *s) { this->power_sensor_ = s; }
   void set_energy_sensor(sensor::Sensor *s) { this->energy_sensor_ = s; }
@@ -166,6 +212,9 @@ class ClevertouchRadiator : public climate::Climate {
   void set_offset_number(ClevertouchTempNumber *n) { this->offset_number_ = n; }
   void set_seq_switch(ClevertouchSeqSwitch *s) { this->seq_switch_ = s; }
   void set_reporting_sensor(binary_sensor::BinarySensor *s) { this->reporting_sensor_ = s; }
+  void set_window_sensor(binary_sensor::BinarySensor *s) { this->window_sensor_ = s; }
+  void set_path_sensor(text_sensor::TextSensor *s) { this->path_sensor_ = s; }
+  void set_boost_time_number(ClevertouchTempNumber *n) { this->boost_time_number_ = n; }
   // Lowest / highest setpoint the radiator is ever sent (off excepted), in C.
   void set_temperature_limits(float lo, float hi) {
     this->min_c_ = lo;
@@ -175,7 +224,7 @@ class ClevertouchRadiator : public climate::Climate {
   uint32_t radio_id() const { return this->config_radio_id_ != 0 ? this->config_radio_id_ : this->store_.radio_id; }
   const char *label() const { return this->label_; }
 
-  void setup_radiator(uint32_t hash);
+  void setup_radiator();
   void on_day_text(int day, const std::string &value);
   void on_limit_index(size_t index);
   void on_temp_number(TempKind kind, float value);
@@ -213,11 +262,14 @@ class ClevertouchRadiator : public climate::Climate {
   bool override_expired_(uint16_t now_minute) const;
   void clear_override_();
   void save_override_();
-  // A timer set on the radiator: a temperature for some time, in any mode.
-  void set_timer_(uint8_t level, int minutes);
+  // A timer: a temperature for some time, in any mode. Started by the boost
+  // preset, or set on the radiator. False without a clock.
+  bool set_timer_(uint8_t level, int minutes);
   void clear_timer_();
   void save_timer_();
   std::string timer_text_() const;
+  void save_boost_();  // also publishes the two boost numbers
+  void set_ctrl_id_(uint32_t id);
   // "eco 16.0 C until 18:15", "override 16.5 C until 18:15", "comfort (manual)", ...
   void update_schedule_status_(bool time_ok, uint16_t now_minute);
   std::string level_text_(uint8_t level) const;
@@ -243,6 +295,8 @@ class ClevertouchRadiator : public climate::Climate {
   float default_comfort_{21.0f};
   float default_reduced_{17.0f};
   float default_frost_{7.0f};
+  float default_boost_{22.0f};
+  uint16_t default_boost_minutes_{60};
   float min_c_{5.0f};
   float max_c_{30.0f};
 
@@ -253,7 +307,8 @@ class ClevertouchRadiator : public climate::Climate {
   text_sensor::TextSensor *mode_sensor_{nullptr};
   ClevertouchScheduleText *day_texts_[7]{};
   ClevertouchLimitSelect *limit_select_{nullptr};
-  ClevertouchTempNumber *temp_numbers_[3]{};
+  ClevertouchTempNumber *temp_numbers_[5]{};  // by TempKind: comfort, eco, away, -, boost
+  ClevertouchTempNumber *boost_time_number_{nullptr};
   text_sensor::TextSensor *schedule_status_{nullptr};
   text_sensor::TextSensor *radio_id_sensor_{nullptr};
   ClevertouchPairSwitch *pair_switch_{nullptr};
@@ -263,8 +318,22 @@ class ClevertouchRadiator : public climate::Climate {
   // echo what the radiator reports (also a setting made on the radiator).
   int8_t seq_want_{-1};
   binary_sensor::BinarySensor *reporting_sensor_{nullptr};
+  binary_sensor::BinarySensor *window_sensor_{nullptr};
+  text_sensor::TextSensor *path_sensor_{nullptr};
+
+  // Several ESPs: each radio's average signal from this radiator, when it last
+  // heard it, and which radio transmits to it.
+  float link_rssi_[MAX_RADIOS]{};  // valid where link_ms_ != 0
+  uint32_t link_ms_[MAX_RADIOS]{};
+  int8_t tx_radio_{-1};
+  uint8_t blind_n_{0};      // not heard by any usable radio: they are tried in turn
+  bool heard_here_{false};  // this ESP's own radio has heard it since boot (for the frequency scan)
 
   RadiatorStore store_{};
+  BoostStore boost_{};
+  ESPPreferenceObject boost_pref_;
+  ESPPreferenceObject ctrl_pref_;
+  CtrlStore ctrl_store_{};
   ESPPreferenceObject store_pref_;
   ESPPreferenceObject points_pref_;
   ESPPreferenceObject energy_pref_;
@@ -295,12 +364,14 @@ class ClevertouchRadiator : public climate::Climate {
   uint32_t pend_ms_{0};  // a change is being pushed (0 = none)
 
   // Last seen on the radio.
-  uint32_t ctrl_id_{0};     // the controller this radiator reports to
+  uint32_t ctrl_id_{0};     // the controller this radiator reports to (kept in flash)
   uint32_t lone_01_ms_{0};  // an 01 to another controller with no report heard before it
   uint32_t lone_01_to_{0};
-  uint32_t join_ms_{0};      // just paired, no report yet (polled until it reports)
-  bool new_pairing_{false};  // paired since boot, no report since
-  bool local_seen_{false};   // a change made at its buttons, reported but not yet acknowledged
+  uint32_t join_ms_{0};           // just paired, no report yet (polled until it reports)
+  uint32_t interval_poll_ms_{0};  // last poll for the poll interval
+  bool new_pairing_{false};       // paired since boot, no report since
+  bool window_open_{false};       // its own open-window detection (frost protection by itself)
+  bool local_seen_{false};        // a change made at its buttons, reported but not yet acknowledged
   int local_set_{0};
   uint8_t local_byte_{0};
   int taken_set_[5]{};  // per RadMode: the setpoint it last took for it (0 = not seen since boot)
@@ -346,8 +417,26 @@ class ClevertouchHub : public Component, public cc1101::CC1101Listener {
   void set_shadow_ok_sensor(sensor::Sensor *s) { this->shadow_ok_sensor_ = s; }
   void set_shadow_bad_sensor(sensor::Sensor *s) { this->shadow_bad_sensor_ = s; }
   void set_missed_sensor(sensor::Sensor *s) { this->missed_sensor_ = s; }
+  // Several ESPs: the shared key and UDP port; this ESP is the master (with
+  // nodes), or a node (master_ip in network byte order, 0 = found by itself).
+  void set_network(const std::string &key, uint16_t port) {
+    this->net_key_ = key;
+    this->net_port_ = port;
+  }
+  void set_master_role() { this->net_master_ = true; }
+  void set_node_role(uint32_t master_ip) {
+    this->net_node_ = true;
+    this->master_ip_cfg_ = master_ip;
+  }
+  void set_nodes_sensor(text_sensor::TextSensor *s) { this->nodes_sensor_ = s; }
+  // Seconds, 0 = off, else 60-240: the YAML's value (the number's, once set in
+  // Home Assistant, until the YAML's changes).
+  void set_poll_interval(uint32_t s) { this->poll_interval_yaml_s_ = s; }
+  void set_poll_interval_number(ClevertouchPollIntervalNumber *n) { this->poll_interval_number_ = n; }
+  void on_poll_interval(float seconds);
 
   void setup() override;
+  void loop() override;
   void dump_config() override;
   void on_shutdown() override;
   float get_setup_priority() const override { return setup_priority::DATA; }
@@ -355,6 +444,8 @@ class ClevertouchHub : public Component, public cc1101::CC1101Listener {
   void on_packet(const std::vector<uint8_t> &packet, float freq_offset, float rssi, uint8_t lqi) override;
 
   void recalibrate();
+  // The "Poll radiators" button: every radiator with a radio ID reports now.
+  void poll_all();
   void start_pairing(ClevertouchRadiator *r);
   void cancel_pairing(ClevertouchRadiator *r);
   // Another controller (the E3) has been heard in the last 5 min.
@@ -383,7 +474,42 @@ class ClevertouchHub : public Component, public cc1101::CC1101Listener {
   void answer_(ClevertouchRadiator *r, const std::vector<uint8_t> &df, const ESPTime &t);
   void send_poll_(ClevertouchRadiator *r, uint32_t delay_ms);
   void send_after_(ClevertouchRadiator *r, const std::vector<uint8_t> &frame, uint32_t delay_ms);
-  void send_(const std::vector<uint8_t> &frame);
+  // Now, via radio (0 = this ESP's, k = node k), or the radio best for r (-1).
+  void send_(ClevertouchRadiator *r, const std::vector<uint8_t> &frame, int radio = -1, bool log = true);
+  // Via node k, at master time at_ms (0 = as soon as it arrives).
+  void send_at_(int radio, const std::vector<uint8_t> &frame, uint32_t at_ms);
+  // A packet that passed the CRC (length byte first), as this ESP alone handles it,
+  // or the master once all radios' copies are in. local: this ESP's radio heard it.
+  void process_packet_(const std::vector<uint8_t> &p, bool local, float local_foff, float rssi);
+  static bool radiator_frame_(const std::vector<uint8_t> &p);
+
+  // Several ESPs.
+  void net_loop_();
+  void net_send_(uint32_t ip, uint16_t port, uint8_t type, const std::vector<uint8_t> &body);
+  void net_broadcast_(uint8_t type, const std::vector<uint8_t> &body);
+  void master_message_(const NetHeader &h, const std::vector<uint8_t> &body, uint32_t ip, uint16_t port);
+  void node_message_(const NetHeader &h, const std::vector<uint8_t> &body, uint32_t ip, uint16_t port);
+  void master_tick_();
+  void node_tick_();
+  void node_forward_(const std::vector<uint8_t> &p, float rssi, uint8_t lqi, float foff);
+  void node_send_hello_(uint32_t ip, uint16_t port);
+  void node_tx_queue_();
+  bool nonce_ok_(uint32_t n) const;
+  void send_ping_(uint32_t ip, uint16_t port, uint32_t node_boot, uint32_t nonce, uint32_t t0, uint16_t rtt);
+  // Master: one radio's copy of a packet; the same packet from several radios
+  // within 250 ms is one, handled 50 ms after it was first heard.
+  void enqueue_rx_(const std::vector<uint8_t> &p, int radio, uint32_t heard, float rssi, float foff);
+  void process_rx_queue_();
+  void remember_sent_(const std::vector<uint8_t> &frame);
+  bool own_echo_(const std::vector<uint8_t> &p);
+  // Each radio's signal from a radiator (from the copies of the packet in hand).
+  void note_links_(ClevertouchRadiator *r, const float *rssi);
+  int radio_for_(ClevertouchRadiator *r);
+  bool radio_usable_(int radio) const;
+  std::string radio_name_(int radio) const;
+  void publish_path_(ClevertouchRadiator *r);
+  void publish_nodes_();
+  uint32_t node_index_(uint32_t id);
   uint32_t index_(ClevertouchRadiator *r) const;
   void retune_(float hz);
   void calibrate_(float freq_offset);
@@ -425,7 +551,7 @@ class ClevertouchHub : public Component, public cc1101::CC1101Listener {
   };
   ESPPreferenceObject cal_pref_;
   ESPPreferenceObject base_pref_;  // the frequency (kHz) the stored correction is relative to
-  float base_hz_{868.35e6f};       // the cc1101's frequency from the YAML
+  float base_hz_{868.30e6f};       // the cc1101's frequency from the YAML
   CalStore cal_{0, false};
   bool cal_applied_{false};
   float cal_sum_{0};
@@ -442,6 +568,17 @@ class ClevertouchHub : public Component, public cc1101::CC1101Listener {
   // Polling the radiators once after boot.
   size_t boot_poll_n_{0};
   uint32_t boot_poll_ms_{0};
+  // Poll interval: a radiator not heard for this long is polled, at most one
+  // poll every 4 s in all.
+  struct PollStore {
+    uint16_t seconds;
+    uint16_t yaml_seconds;  // the YAML's value then: a new one in the YAML wins
+  };
+  ESPPreferenceObject poll_pref_;
+  uint32_t poll_interval_s_{0};
+  uint32_t poll_interval_yaml_s_{0};
+  uint32_t interval_poll_ms_{0};  // the last poll for it, of any radiator
+  ClevertouchPollIntervalNumber *poll_interval_number_{nullptr};
 
   // Pairing.
   ClevertouchRadiator *pairing_{nullptr};
@@ -463,6 +600,80 @@ class ClevertouchHub : public Component, public cc1101::CC1101Listener {
   std::string last_status_;
   std::string notice_;
   uint32_t notice_until_{0};
+
+  // The packet being processed: when it was first heard (master time) and each
+  // radio's signal (NAN: that radio didn't hear it).
+  uint32_t cur_rx_ms_{0};
+  float cur_rssi_[MAX_RADIOS]{};
+  int cur_best_radio_{0};
+
+  // Several ESPs.
+  std::string net_key_;
+  uint16_t net_port_{NET_PORT};
+  bool net_master_{false};
+  bool net_node_{false};
+  NetSocket sock_;
+  uint32_t sock_try_ms_{0};
+  uint32_t boot_id_{0};
+  uint32_t self_id_{0};  // a node: a hash of its name; the master: 0
+  uint32_t tx_seq_{0};
+  uint32_t net_tick_n_{0};
+  text_sensor::TextSensor *nodes_sensor_{nullptr};
+  // Master: its nodes (node k is radio k), the radio queue, frames it sent.
+  struct NodeInfo {
+    uint32_t id;
+    std::string name;
+    uint32_t ip;
+    uint16_t port;
+    uint32_t boot;  // 0 = not confirmed yet
+    uint32_t last_seq;
+    uint32_t nonce;  // the node's latest challenge, echoed in every ping and tx
+    // A new boot counts only through a pong to the ping we sent it: a replayed
+    // older message can't move the master back to an earlier boot.
+    uint32_t pending_boot;
+    uint32_t pending_t0;  // 0 = none
+    ClockSync sync;
+    uint32_t last_pong_ms;  // 0 = never
+    uint32_t forwarded;     // packets
+    float corr_khz;
+    bool calibrated;
+    bool tx_ready;  // false in its first 30 s: it doesn't transmit yet
+  };
+  std::vector<NodeInfo> nodes_;
+  struct RxCopy {
+    std::vector<uint8_t> p;
+    uint32_t heard;
+    float rssi[MAX_RADIOS];
+    bool has_local;
+    float local_foff;
+    bool done;
+    uint32_t done_ms;
+  };
+  std::vector<RxCopy> rxq_;
+  struct SentFrame {
+    std::vector<uint8_t> f;
+    uint32_t ms;
+  };
+  std::vector<SentFrame> sent_;
+  // Node: its master and the frames it is to transmit.
+  uint32_t master_ip_cfg_{0};
+  uint32_t master_ip_{0};
+  uint16_t master_port_{0};
+  uint32_t master_boot_{0};
+  uint32_t master_seq_{0};
+  uint32_t master_seen_ms_{0};  // 0 = not since boot
+  uint32_t hello_ms_{0};
+  uint32_t forwarded_{0};
+  // Challenges: a ping or tx must echo one of these (new every 30 s, the last
+  // three valid), so a message recorded earlier and replayed is refused.
+  uint32_t nonces_[3]{};
+  uint32_t nonce_ms_{0};
+  uint32_t badkey_log_ms_{0};
+  struct NodeTx {
+    uint32_t due;
+    std::vector<uint8_t> frame;
+  };
+  std::vector<NodeTx> node_txq_;
 };
 
 }  // namespace esphome::clevertouch_radio

@@ -1,5 +1,65 @@
 # Changelog
 
+## 1.1.0 (2026-12-10)
+
+- **Boost preset.** Preset boost in Home Assistant heats to a temperature for
+  a time, in any mode, then the mode before comes back. It uses the radiator's
+  own timer, so the radiator shows it too. New per radiator: "Boost
+  temperature" and "Boost duration" numbers, and the YAML options `boost`
+  (default 22 °C / 72 °F) and `boost_time` (default 60min, 5min to 24h). A
+  timer set on the radiator now also shows as preset boost (before: no
+  preset), and "Schedule status" says "boost …" instead of "timer …". Changing
+  only the target temperature during a boost changes that boost's
+  temperature.
+- **Open window sensor** per radiator: on while the radiator's own open-window
+  detection is on (frost protection by itself until the radiator ends it). A
+  change made meanwhile is no longer polled for 90 s: it is taken when the
+  detection ends. A radiator's first report during a detection isn't taken as
+  its mode.
+- **Optional "Poll radiators" button** (`poll:` under `clevertouch_radio:`):
+  every radiator with a radio ID reports at once.
+- **Poll interval** ("Poll interval" number, `poll_interval:` in the YAML; off
+  by default): a radiator that hasn't reported for 60-240 s is polled. At most
+  one poll every 4 s in all, so the polls stay under 0.5 % airtime.
+- **Radio nodes.** Extra ESP32s with a CC1101 for radiators the main ESP
+  doesn't hear well: with `nodes:` on the master and `node:` on each node (the
+  same key), a node forwards every packet it hears to the master and transmits
+  what the master sends; the master transmits to each radiator via the radio
+  that hears it best, and drops a node that stops answering. Nodes need no
+  radiator configuration. Answers via a node are timed in the node's own clock
+  (offset and round trip from the master's pings). The messages are signed
+  with the key (HMAC-SHA256), and a recorded message is not accepted again,
+  also not after a restart. The master and the nodes need `wifi:` or
+  `ethernet:`. New: `example/radio-node.yaml`, "Nodes" on the master and
+  "Radio path" per radiator.
+- **Listen-only install:** `radiators:` can be left out (or empty). The ESP
+  then never transmits; devices heard are logged and listed, e.g. to send a
+  log of a device that isn't supported yet.
+- **Radiators that leave out the `0a 47` tag** at the end of their reports
+  are now answered (seen at a user's: "report not in the known layout, not
+  answered", with the same tags otherwise).
+- **Fixed: radiators with names that differ only in the last character**
+  ("Bedroom 1", "Bedroom 2") could overwrite each other's stored settings, so
+  that after a restart a schedule, temperature offset, energy total or
+  temporary change was gone; with some names (1 and 4, for example) also the
+  temperatures, and the pairing if `radio_id` isn't in the YAML. Each setting
+  now has its own place in flash. What 1.0.x stored is taken over at the first
+  start; with such names, check the schedules and offsets once after updating.
+- **After a restart,** radiators paired to another controller ID than the
+  ESP's own (to an earlier ESP, for example) are polled with the right ID at
+  once: the ID is now stored per radiator. Before, they ignored those polls and
+  showed no values until their own next report, up to 4 minutes later. The
+  first restart after the update still works the old way.
+- **868.30 MHz** in the example: that's where the radiators are. The E3 sets
+  868.30 MHz and then retunes to 868.35 MHz on its own hardware, which 1.0
+  copied. Nothing changes for an ESP that keeps `frequency: 868.35MHz`; one
+  that changes to 868.30 keeps its calibrated tuning (the correction moves by
+  50 kHz). The suggested frequencies to try when nothing is heard are now
+  around 868.30 MHz.
+- README: how to help with Watts Vision and other devices, and which systems
+  use this protocol. PROTOCOL.md: the frequency, the device type in the IDs,
+  the open-window bits, and what is now known about Watts Vision.
+
 ## 1.0.1 (2026-11-28)
 
 - Pairing on a fresh install: the controller ID made from the MAC address is

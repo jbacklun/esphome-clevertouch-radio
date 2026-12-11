@@ -69,7 +69,8 @@ check(cr._minute_of_day("18:15") == 1095, "24h")
 
 
 # --- temperature unit: defaults, ranges, conversion ---------------------------
-ENTITY_KEYS = ("room_temperature", "comfort_temperature", "eco_temperature", "away_temperature", "temperature_offset")
+ENTITY_KEYS = ("room_temperature", "comfort_temperature", "eco_temperature", "away_temperature",
+               "boost_temperature", "temperature_offset")
 
 
 def radiator(**kw):
@@ -97,6 +98,13 @@ check(all(f[k]["unit_of_measurement"] == "°F" for k in ENTITY_KEYS), "F: entiti
 f = cr._apply_unit(config("F", radiator(comfort=69)))["radiators"][0]
 check(f["comfort"] == 20.5, f"69 F in 0.5 C steps: {f['comfort']}")
 
+c = cr._apply_unit(config("C", radiator()))["radiators"][0]
+check(c["boost"] == 22, f"C boost default 22: {c['boost']}")
+f = cr._apply_unit(config("F", radiator()))["radiators"][0]
+check(f["boost"] == 22, f"F boost default 72 F = 22 C: {f['boost']}")
+check(raises(cr._apply_unit, config("C", radiator(boost=40))) is not None, "boost 40 C accepted")
+check(cr._apply_unit(config("C"))["radiators"] == [], "no radiators (listen only) rejected")
+
 check(raises(cr._apply_unit, config("F", radiator(comfort=21))) is not None, "21 accepted as F")
 check(raises(cr._apply_unit, config("C", radiator(comfort=70))) is not None, "70 accepted as C")
 check(raises(cr._apply_unit, config("C", radiator(min_temperature=20, max_temperature=20))) is not None,
@@ -116,12 +124,37 @@ check(unique({"name": "A"}, {"name": "A"}) is not None, "duplicate name accepted
 check(unique({"name": "A", "radio_id": 1}, {"name": "B", "radio_id": 1}) is not None, "duplicate radio_id accepted")
 
 
+# --- several ESPs: master or node -----------------------------------------------
+def roles(**kw):
+    return raises(cr._check_roles, {cr.CONF_RADIATORS: [], **kw})
+
+
+NET = {"key": "0123456789", "port": 52868}
+check(roles(nodes=NET) is None, "master rejected")
+check(roles(node=NET) is None, "node rejected")
+check(roles(node=NET, nodes=NET) is not None, "master and node at once accepted")
+check(raises(cr._check_roles, {cr.CONF_RADIATORS: [{"name": "A"}], "node": NET}) is not None,
+      "node with radiators accepted")
+check(roles(node=NET, poll={"name": "Poll radiators"}) is not None, "node with a poll button accepted")
+check(raises(cr.NODES_SCHEMA, {"key": "short"}) is not None, "a 5-character key accepted")
+
+# --- poll interval: off, or 60-240 s ---------------------------------------------
+check(cr.poll_interval("0s").total_seconds == 0, "0s (off) rejected")
+check(cr.poll_interval("60s").total_seconds == 60 and cr.poll_interval("4min").total_seconds == 240, "60s / 4min")
+check(raises(cr.poll_interval, "30s") is not None, "30s accepted")
+check(raises(cr.poll_interval, "5min") is not None, "5min accepted")
+check(cr.NODE_SCHEMA({"key": "0123456789"})["port"] == cr.NET_PORT, "default port")
+
+
 # --- controller entities, radio IDs ---------------------------------------------
 v = cr._fill_hub_entities({"control": {"icon": "mdi:radiator"}, "status": {"internal": True}})
 check(v["control"]["name"] == "Control radiators" and v["status"]["name"] == "Controller status",
       f"default names not filled: {v}")
 v = cr._fill_hub_entities({"control": {"name": "Radiator control"}})
 check(v["control"]["name"] == "Radiator control", "a given name was replaced")
+v = cr._fill_hub_entities({"poll": None})
+check(v["poll"] == {"name": "Poll radiators"}, f"'poll:' without options: {v}")
+check("poll" not in cr._fill_hub_entities({}), "poll button added without 'poll:'")
 check(raises(cr._fill_hub_entities, {"control": {"restore_mode": "ALWAYS_ON"}}) is not None,
       "restore_mode accepted instead of control_radiators")
 

@@ -1,0 +1,64 @@
+# CI only: a radio node (it forwards what it hears to its master and transmits
+# for it), with the master's address set by hand. Not a config to use; see the
+# README, "Large houses".
+
+esphome:
+  name: clevertouch-node-test
+
+esp32:
+  variant: esp32
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  reboot_timeout: 0s
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+  power_save_mode: none
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [clevertouch_radio]
+
+time:
+  - platform: sntp
+    id: sntp_time
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+  miso_pin: GPIO19
+
+cc1101:
+  id: radio
+  cs_pin: GPIO5
+  gdo0_pin: GPIO4
+  frequency: 868.30MHz
+  modulation_type: GFSK
+  symbol_rate: 38383
+  fsk_deviation: 19kHz
+  filter_bandwidth: 203kHz
+  channel: 0
+  packet_mode: true
+  packet_length: 0
+  crc_enable: true
+  whitening: false
+  sync_mode: 30/32
+  sync1: 0xD3
+  sync0: 0x91
+  num_preamble: 2
+
+clevertouch_radio:
+  node:
+    key: ci-test-key-0123
+    port: 52900
+    master: 192.168.1.20
+  status:
+    name: Node status

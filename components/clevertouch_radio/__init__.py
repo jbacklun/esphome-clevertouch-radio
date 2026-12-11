@@ -18,6 +18,7 @@ from esphome.components import (
     time,
 )
 import esphome.config_validation as cv
+import esphome.final_validate as fv
 from esphome.const import (
     CONF_DEVICE_ID,
     CONF_FREQUENCY,
@@ -25,10 +26,12 @@ from esphome.const import (
     CONF_NAME,
     CONF_TIME_ID,
     DEVICE_CLASS_CONNECTIVITY,
+    DEVICE_CLASS_DURATION,
     DEVICE_CLASS_ENERGY,
     DEVICE_CLASS_SIGNAL_STRENGTH,
     DEVICE_CLASS_TEMPERATURE,
     DEVICE_CLASS_TEMPERATURE_DELTA,
+    DEVICE_CLASS_WINDOW,
     ENTITY_CATEGORY_CONFIG,
     ENTITY_CATEGORY_DIAGNOSTIC,
     STATE_CLASS_MEASUREMENT,
@@ -36,6 +39,7 @@ from esphome.const import (
     UNIT_CELSIUS,
     UNIT_DECIBEL_MILLIWATT,
     UNIT_KILOWATT_HOURS,
+    UNIT_MINUTE,
     UNIT_PERCENT,
 )
 from esphome.core import CORE
@@ -60,20 +64,59 @@ CONF_SCHEDULE = "schedule"
 CONF_COMFORT = "comfort"
 CONF_ECO = "eco"
 CONF_AWAY = "away"
+CONF_BOOST = "boost"
+CONF_BOOST_TIME = "boost_time"
 CONF_MIN_TEMPERATURE = "min_temperature"
 CONF_MAX_TEMPERATURE = "max_temperature"
 CONF_TEMPERATURE_UNIT = "temperature_unit"
 CONF_TIME_FORMAT = "time_format"
+CONF_NODES = "nodes"
+CONF_NODE = "node"
+CONF_KEY = "key"
+CONF_PORT = "port"
+CONF_MASTER = "master"
+NET_PORT = 52868  # as in clevertouch_logic.h
 UNIT_FAHRENHEIT = "\u00b0F"
 
-TEMPERATURE = cv.float_  # range and unit: _apply_unit()
+# Several ESPs: the key every one of them signs its messages with.
+NETWORK_KEY = cv.All(cv.string_strict, cv.Length(min=8))
+# On the master (the ESP with the radiators): it uses radio nodes.
+NODES_SCHEMA = cv.Schema(
+    {
+        cv.Required(CONF_KEY): NETWORK_KEY,
+        cv.Optional(CONF_PORT, default=NET_PORT): cv.port,
+    }
+)
+# On a radio node: it forwards what it hears to the master and transmits for it.
+NODE_SCHEMA = cv.Schema(
+    {
+        cv.Required(CONF_KEY): NETWORK_KEY,
+        cv.Optional(CONF_PORT, default=NET_PORT): cv.port,
+        # Only if broadcasts don't get through: else the node finds the master itself.
+        cv.Optional(CONF_MASTER): cv.ipv4address,
+    }
+)
 
-# Per unit: (lowest, highest, defaults for comfort / eco / away / min / max).
+TEMPERATURE = cv.float_  # range and unit: _apply_unit()
+CONF_POLL_INTERVAL = "poll_interval"
+
+
+def poll_interval(value):
+    """0s (off) or 60-240 s: radiators report by themselves every 150-240 s, so
+    a longer interval would hardly ever poll."""
+    v = cv.positive_time_period_seconds(value)
+    if v.total_seconds != 0 and not 60 <= v.total_seconds <= 240:
+        raise cv.Invalid("poll_interval is 0s (off) or from 60s to 240s (radiators report every 150-240 s by themselves)")
+    return v
+
+# Per unit: (lowest, highest, defaults for comfort / eco / away / boost / min / max).
 UNITS = {
-    "C": (5, 30, {CONF_COMFORT: 21, CONF_ECO: 17, CONF_AWAY: 7, CONF_MIN_TEMPERATURE: 5, CONF_MAX_TEMPERATURE: 30}),
-    "F": (41, 86, {CONF_COMFORT: 70, CONF_ECO: 63, CONF_AWAY: 45, CONF_MIN_TEMPERATURE: 41, CONF_MAX_TEMPERATURE: 86}),
+    "C": (5, 30, {CONF_COMFORT: 21, CONF_ECO: 17, CONF_AWAY: 7, CONF_BOOST: 22,
+                  CONF_MIN_TEMPERATURE: 5, CONF_MAX_TEMPERATURE: 30}),
+    "F": (41, 86, {CONF_COMFORT: 70, CONF_ECO: 63, CONF_AWAY: 45, CONF_BOOST: 72,
+                   CONF_MIN_TEMPERATURE: 41, CONF_MAX_TEMPERATURE: 86}),
 }
-TEMP_KEYS = (CONF_COMFORT, CONF_ECO, CONF_AWAY, CONF_MIN_TEMPERATURE, CONF_MAX_TEMPERATURE)
+TEMP_KEYS = (CONF_COMFORT, CONF_ECO, CONF_AWAY, CONF_BOOST, CONF_MIN_TEMPERATURE, CONF_MAX_TEMPERATURE)
 
 ns = cg.esphome_ns.namespace("clevertouch_radio")
 ClevertouchHub = ns.class_("ClevertouchHub", cg.Component)
@@ -85,6 +128,8 @@ TempKind = ns.enum("TempKind")
 ClevertouchPairSwitch = ns.class_("ClevertouchPairSwitch", switch.Switch)
 ClevertouchSeqSwitch = ns.class_("ClevertouchSeqSwitch", switch.Switch)
 ClevertouchRecalButton = ns.class_("ClevertouchRecalButton", button.Button)
+ClevertouchPollButton = ns.class_("ClevertouchPollButton", button.Button)
+ClevertouchPollIntervalNumber = ns.class_("ClevertouchPollIntervalNumber", number.Number)
 ClevertouchControlSwitch = ns.class_("ClevertouchControlSwitch", switch.Switch)
 
 # Preset temperatures: radiator store field -> (entity key, icon).
@@ -92,6 +137,7 @@ TEMP_NUMBERS = {
     "TEMP_COMFORT": ("comfort_temperature", "mdi:sun-thermometer"),
     "TEMP_REDUCED": ("eco_temperature", "mdi:leaf"),
     "TEMP_FROST": ("away_temperature", "mdi:snowflake-thermometer"),
+    "TEMP_BOOST": ("boost_temperature", "mdi:fire"),
 }
 
 LIMIT_OPTIONS = ["90 °C (100 %)", "75 °C (70 %)", "60 °C (55 %)"]
@@ -214,9 +260,13 @@ RADIATOR_ENTITIES = {
     "comfort_temperature": "Comfort temperature",
     "eco_temperature": "Eco temperature",
     "away_temperature": "Away temperature",
+    "boost_temperature": "Boost temperature",
+    "boost_duration": "Boost duration",
+    "open_window": "Open window",
     "temperature_offset": "Temperature offset",
     "pairing": "Pairing",
     "sequential_control": "Sequential control",
+    "radio_path": "Radio path",
 }
 
 
@@ -270,7 +320,8 @@ def _apply_unit(config):
             # Shown in F too (the climate entity stays C: ESPHome climate is always C,
             # Home Assistant converts it).
             rc["room_temperature"]["unit_of_measurement"] = UNIT_FAHRENHEIT
-            for key in ("comfort_temperature", "eco_temperature", "away_temperature", "temperature_offset"):
+            for key in ("comfort_temperature", "eco_temperature", "away_temperature", "boost_temperature",
+                        "temperature_offset"):
                 rc[key]["unit_of_measurement"] = UNIT_FAHRENHEIT
     return config
 
@@ -293,6 +344,13 @@ RADIATOR_SCHEMA = cv.All(
             cv.Optional(CONF_COMFORT): TEMPERATURE,
             cv.Optional(CONF_ECO): TEMPERATURE,
             cv.Optional(CONF_AWAY): TEMPERATURE,  # frost protection
+            # The boost preset: this temperature for this long, then the mode
+            # before. Starting values of the two numbers.
+            cv.Optional(CONF_BOOST): TEMPERATURE,
+            cv.Optional(CONF_BOOST_TIME, default="60min"): cv.All(
+                cv.positive_time_period_minutes,
+                cv.Range(min=cv.TimePeriod(minutes=5), max=cv.TimePeriod(hours=24)),
+            ),
             # The radiator is never sent a setpoint outside these (off excepted);
             # a change on its buttons beyond them is pushed back to the limit.
             cv.Optional(CONF_MIN_TEMPERATURE): TEMPERATURE,
@@ -330,6 +388,17 @@ RADIATOR_SCHEMA = cv.All(
             cv.Required("reporting"): binary_sensor.binary_sensor_schema(
                 device_class=DEVICE_CLASS_CONNECTIVITY,
                 entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
+            # The radiator's own open-window detection.
+            cv.Required("open_window"): binary_sensor.binary_sensor_schema(
+                device_class=DEVICE_CLASS_WINDOW,
+            ),
+            cv.Required("boost_duration"): number.number_schema(
+                ClevertouchTempNumber,
+                icon="mdi:timer-outline",
+                entity_category=ENTITY_CATEGORY_CONFIG,
+                device_class=DEVICE_CLASS_DURATION,
+                unit_of_measurement=UNIT_MINUTE,
             ),
             cv.Required("temperature_offset"): number.number_schema(
                 ClevertouchTempNumber,
@@ -382,6 +451,10 @@ RADIATOR_SCHEMA = cv.All(
                 entity_category=ENTITY_CATEGORY_CONFIG,
                 default_restore_mode="ALWAYS_OFF",
             ),
+            # With radio nodes only: which radio transmits to it, and the signals.
+            cv.Required("radio_path"): text_sensor.text_sensor_schema(
+                icon="mdi:access-point", entity_category=ENTITY_CATEGORY_DIAGNOSTIC
+            ),
         }
     ),
 )
@@ -404,6 +477,18 @@ def _check_unique(config):
     return config
 
 
+def _check_roles(config):
+    """A master (with radiators, and nodes: to use radio nodes) or a node."""
+    if CONF_NODE in config:
+        if CONF_NODES in config:
+            raise cv.Invalid("an ESP is either a master (nodes:) or a radio node (node:), not both")
+        if config[CONF_RADIATORS]:
+            raise cv.Invalid("a radio node has no radiators: they go in the master's YAML (the one with nodes:)")
+        if "poll" in config:
+            raise cv.Invalid("the poll button goes in the master's YAML")
+    return config
+
+
 def _hub_entity(name):
     return {CONF_NAME: name}
 
@@ -417,6 +502,9 @@ HUB_ENTITIES = {
     "unassigned": "Unconfigured devices heard",
     "frequency_correction": "Frequency correction",
     "recalibrate": "Recalibrate frequency",
+    "poll": "Poll radiators",
+    "poll_interval_number": "Poll interval",
+    "nodes_status": "Nodes",
     "shadow_matches": "E3 shadow matches",
     "shadow_mismatches": "E3 shadow mismatches",
     "missed_reports": "Missed radiator reports",
@@ -434,7 +522,9 @@ def _fill_hub_entities(value):
             "under clevertouch_radio:, instead of restore_mode under control:"
         )
     for key, name in HUB_ENTITIES.items():
-        if key in value and isinstance(value[key], dict) and CONF_NAME not in value[key]:
+        if key in value and value[key] is None:  # "poll:" with nothing under it
+            value[key] = {CONF_NAME: name}
+        elif key in value and isinstance(value[key], dict) and CONF_NAME not in value[key]:
             value[key] = {**value[key], CONF_NAME: name}
     return value
 
@@ -468,8 +558,10 @@ CONFIG_SCHEMA = cv.All(cv.only_on_esp32, _fill_hub_entities, cv.Schema(
         cv.Optional(CONF_CONTROL_RADIATORS, default="DEFAULT_OFF"): cv.one_of(
             "DEFAULT_ON", "DEFAULT_OFF", upper=True
         ),
-        cv.Required(CONF_RADIATORS): cv.All(
-            cv.ensure_list(RADIATOR_SCHEMA), cv.Length(min=1, max=32)
+        # None (or "radiators: []"): only listen, e.g. to log devices that
+        # aren't supported yet. Nothing is ever transmitted then.
+        cv.Optional(CONF_RADIATORS, default=[]): cv.All(
+            cv.ensure_list(RADIATOR_SCHEMA), cv.Length(max=32)
         ),
         cv.Optional(
             "control", default=_hub_entity("Control radiators")
@@ -504,6 +596,29 @@ CONFIG_SCHEMA = cv.All(cv.only_on_esp32, _fill_hub_entities, cv.Schema(
         ): button.button_schema(
             ClevertouchRecalButton, icon="mdi:tune", entity_category=ENTITY_CATEGORY_CONFIG
         ),
+        # Optional: only with "poll:" in the YAML. Every radiator reports now.
+        cv.Optional("poll"): button.button_schema(ClevertouchPollButton, icon="mdi:refresh"),
+        # A radiator not heard for this long is polled; 0s = off. The starting
+        # value of "Poll interval" (a new value here replaces the one set there).
+        cv.Optional(CONF_POLL_INTERVAL, default="0s"): poll_interval,
+        cv.Optional(
+            "poll_interval_number", default=_hub_entity("Poll interval")
+        ): number.number_schema(
+            ClevertouchPollIntervalNumber,
+            icon="mdi:timer-refresh-outline",
+            entity_category=ENTITY_CATEGORY_CONFIG,
+            device_class=DEVICE_CLASS_DURATION,
+            unit_of_measurement="s",
+        ),
+        # Several ESPs: this one is the master and uses radio nodes ...
+        cv.Optional(CONF_NODES): NODES_SCHEMA,
+        # ... or this one is a radio node.
+        cv.Optional(CONF_NODE): NODE_SCHEMA,
+        cv.Optional(
+            "nodes_status", default=_hub_entity("Nodes")
+        ): text_sensor.text_sensor_schema(
+            icon="mdi:access-point-network", entity_category=ENTITY_CATEGORY_DIAGNOSTIC
+        ),
         cv.Optional(
             "shadow_matches", default=_hub_entity("E3 shadow matches")
         ): sensor.sensor_schema(
@@ -520,7 +635,18 @@ CONFIG_SCHEMA = cv.All(cv.only_on_esp32, _fill_hub_entities, cv.Schema(
             accuracy_decimals=0, entity_category=ENTITY_CATEGORY_DIAGNOSTIC
         ),
     }
-).extend(cv.COMPONENT_SCHEMA), _check_unique, _apply_unit)
+).extend(cv.COMPONENT_SCHEMA), _check_unique, _check_roles, _apply_unit)
+
+
+def _final_validate(config):
+    """Radio nodes talk over the network: without wifi: or ethernet: they would
+    build and then do nothing."""
+    if (CONF_NODES in config or CONF_NODE in config) and "network" not in fv.full_config.get():
+        raise cv.Invalid("radio nodes (nodes: / node:) need this ESP on the network (wifi: or ethernet:)")
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
 
 
 async def to_code(config):
@@ -528,16 +654,17 @@ async def to_code(config):
     await cg.register_component(hub, config)
     cg.add(hub.set_radio(await cg.get_variable(config[CONF_CC1101_ID])))
     # The frequency correction is added to the cc1101's frequency from the YAML
-    # (868.35 MHz in the example); changing it is the manual way to find radiators
-    # a badly-off module doesn't hear before its first calibration.
-    base = 868.35e6
+    # (868.30 MHz in the example, where the radiators are; 1.0 had 868.35, the
+    # E3's own setting); changing it is the manual way to find radiators a
+    # badly-off module doesn't hear before its first calibration.
+    base = 868.30e6
     for rc in CORE.config.get("cc1101", []):
         if rc[CONF_ID].id == config[CONF_CC1101_ID].id:
-            if 867.85e6 <= rc[CONF_FREQUENCY] <= 868.85e6:
+            if 867.8e6 <= rc[CONF_FREQUENCY] <= 868.85e6:
                 base = rc[CONF_FREQUENCY]
             else:
                 _LOGGER.warning(
-                    "clevertouch_radio: cc1101 frequency %.3f MHz is not near 868.35 MHz; using 868.35 MHz",
+                    "clevertouch_radio: cc1101 frequency %.3f MHz is not near 868.3 MHz; using 868.30 MHz",
                     rc[CONF_FREQUENCY] / 1e6,
                 )
     cg.add(hub.set_base_frequency(base))
@@ -553,6 +680,26 @@ async def to_code(config):
         cg.add(hub.set_12h(True))
     for dev in config[CONF_IGNORE]:
         cg.add(hub.add_ignored(dev))
+
+    if CONF_NODE in config:
+        # A radio node: its own status, frequency correction and recalibration;
+        # everything else (radiators, control, the lists) is on the master.
+        nc = config[CONF_NODE]
+        ip = 0
+        if CONF_MASTER in nc:
+            a, b, c, d = (int(x) for x in str(nc[CONF_MASTER]).split("."))
+            ip = a | b << 8 | c << 16 | d << 24  # network byte order, as lwIP keeps it on the ESP32
+        cg.add(hub.set_network(nc[CONF_KEY], nc[CONF_PORT]))
+        cg.add(hub.set_node_role(ip))
+        cg.add(hub.set_status_sensor(await text_sensor.new_text_sensor(config["status"])))
+        cg.add(hub.set_freq_sensor(await sensor.new_sensor(config["frequency_correction"])))
+        recal = await button.new_button(config["recalibrate"])
+        cg.add(recal.set_hub(hub))
+        return
+    if CONF_NODES in config:
+        cg.add(hub.set_network(config[CONF_NODES][CONF_KEY], config[CONF_NODES][CONF_PORT]))
+        cg.add(hub.set_master_role())
+        cg.add(hub.set_nodes_sensor(await text_sensor.new_text_sensor(config["nodes_status"])))
 
     sw = await switch.new_switch(config["control"])
     mode = "ON" if config[CONF_CONTROL_RADIATORS] == "DEFAULT_ON" else "OFF"
@@ -571,6 +718,13 @@ async def to_code(config):
     cg.add(hub.set_missed_sensor(await sensor.new_sensor(config["missed_reports"])))
     recal = await button.new_button(config["recalibrate"])
     cg.add(recal.set_hub(hub))
+    if "poll" in config:
+        poll = await button.new_button(config["poll"])
+        cg.add(poll.set_hub(hub))
+    cg.add(hub.set_poll_interval(int(config[CONF_POLL_INTERVAL].total_seconds)))
+    pint = await number.new_number(config["poll_interval_number"], min_value=0, max_value=240, step=10)
+    cg.add(pint.set_hub(hub))
+    cg.add(hub.set_poll_interval_number(pint))
 
     for rc in config[CONF_RADIATORS]:
         rad = await climate.new_climate(rc["climate"])
@@ -588,6 +742,7 @@ async def to_code(config):
         cg.add(
             rad.set_default_temperatures(rc[CONF_COMFORT], rc[CONF_ECO], rc[CONF_AWAY])
         )
+        cg.add(rad.set_default_boost(rc[CONF_BOOST], int(rc[CONF_BOOST_TIME].total_minutes)))
         lo, hi = rc[CONF_MIN_TEMPERATURE], rc[CONF_MAX_TEMPERATURE]
         cg.add(rad.set_temperature_limits(lo, hi))
         cg.add(
@@ -595,6 +750,9 @@ async def to_code(config):
                 await binary_sensor.new_binary_sensor(rc["reporting"])
             )
         )
+        cg.add(rad.set_window_sensor(await binary_sensor.new_binary_sensor(rc["open_window"])))
+        if CONF_NODES in config:
+            cg.add(rad.set_path_sensor(await text_sensor.new_text_sensor(rc["radio_path"])))
         cg.add(rad.set_room_sensor(await sensor.new_sensor(rc["room_temperature"])))
         cg.add(rad.set_power_sensor(await sensor.new_sensor(rc["heating_power"])))
         cg.add(rad.set_energy_sensor(await sensor.new_sensor(rc["energy"])))
@@ -635,6 +793,10 @@ async def to_code(config):
         )
         cg.add(off.set_radiator(rad, TempKind.TEMP_OFFSET))
         cg.add(rad.set_offset_number(off))
+        # How long the boost preset lasts (the radiator counts it in minutes).
+        bt = await number.new_number(rc["boost_duration"], min_value=5, max_value=1440, step=5)
+        cg.add(bt.set_radiator(rad, TempKind.BOOST_TIME))
+        cg.add(rad.set_boost_time_number(bt))
         pair = await switch.new_switch(rc["pairing"])
         cg.add(pair.set_radiator(rad))
         cg.add(rad.set_pair_switch(pair))

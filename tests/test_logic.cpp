@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -194,11 +195,41 @@ static void test_frames() {
   CHECK(timer.size() == 36 && timer[21] == 0x04 && timer[22] == 0xe1 && timer[27] == 0xda, "usual layout");
   CHECK(take_timer_tag(timer) == 0 && timer.size() == 36, "nothing to take out");
 
+  // Radiators without the 0a 47 tag at the end (a user's, "report not in the
+  // known layout" in 1.0): the same layout, 2 bytes shorter.
+  auto short_df = hex("21F11A6571C6F14F8B6CDF203100404B02788A027208E100370000DA0000000CF65F");
+  CHECK(short_df.size() == 34 && crc16(short_df, 1, 32) == (short_df[32] | short_df[33] << 8), "short report");
+  CHECK(report_size_ok(short_df.size()) && report_layout_ok(short_df), "%s", decode_tags(short_df).c_str());
+  CHECK(decode_tags(short_df) == "df=20310040 4b=0278 8a=027208 e1=00370000 da=0000000c", "%s",
+        decode_tags(short_df).c_str());
+  auto short_timer = hex("24F11A6571C6F14F8B6CDF203100404B02788A0272085B003CE100370000DA0000000C9A19");
+  CHECK(report_size_ok(short_timer.size()) && !report_layout_ok(short_timer), "timer tag still in");
+  CHECK(take_timer_tag(short_timer) == 60 && short_timer.size() == 34 && report_layout_ok(short_timer), "timer");
+  CHECK(report_layout_ok(df) && !report_size_ok(35) && !report_size_ok(16), "usual report, other sizes");
+  auto moved = df;
+  moved[22] = 0xda;  // tags in another order: not read by the fixed offsets
+  CHECK(!report_layout_ok(moved), "another layout");
+
   auto odd = hex("0FF1000000C6F14F8B6C"
                  "8a0284"
                  "0000");
   CHECK(decode_tags(odd).find("|") != std::string::npos, "%s", decode_tags(odd).c_str());
   CHECK(decode_tags(hex("0D0102")).empty(), "short frame");
+
+  // Open-window detection, captured (frost protection by itself, df 2a 30 02):
+  // only the df tag's first byte tells it apart. Auto chosen on the radiator
+  // (df 20 31 02) sets bit 1 of the third byte too, and isn't one.
+  auto window = hex("23F11A9E7EC6F14F8B6CDF2A3002404B026B8A01BE02E10064000"
+                    "0DA001500140A4763C1");
+  CHECK(crc16(window, 1, window.size() - 2) == (window[window.size() - 2] | window[window.size() - 1] << 8),
+        "open-window report CRC");
+  CHECK(report_window_open(window), "open window");
+  CHECK(!report_window_open(df), "normal report");
+  auto auto_chosen = window;
+  auto_chosen[11] = 0x20;
+  auto_chosen[12] = 0x31;
+  CHECK(!report_window_open(auto_chosen), "auto chosen on the radiator");
+  CHECK(!report_window_open(watts), "not a radiator report");
 }
 
 static void test_overrides() {
@@ -242,6 +273,125 @@ static void test_overrides() {
   CHECK(!override_expired(-1, -1, 5000), "as expected");
 }
 
+static std::string hexstr(const uint8_t *d, size_t n) {
+  std::string s;
+  char b[3];
+  for (size_t i = 0; i < n; i++) {
+    snprintf(b, sizeof(b), "%02x", d[i]);
+    s += b;
+  }
+  return s;
+}
+
+static std::string sha_of(const std::string &m) {
+  uint8_t out[32];
+  sha256((const uint8_t *) m.data(), m.size(), out);
+  return hexstr(out, 32);
+}
+
+static std::string hmac_of(const std::string &key, const std::string &m) {
+  uint8_t out[32];
+  hmac_sha256(key, (const uint8_t *) m.data(), m.size(), out);
+  return hexstr(out, 32);
+}
+
+static void test_net() {
+  // FIPS 180-4 / NIST examples (one block, two blocks after padding, several blocks).
+  CHECK(sha_of("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty");
+  CHECK(sha_of("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "abc");
+  CHECK(sha_of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        "56 bytes");
+  CHECK(sha_of(std::string(1000, 'a')) == "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3",
+        "1000 bytes");
+  // RFC 4231 test cases 1, 2 and 6 (a key longer than a block).
+  CHECK(hmac_of(std::string(20, '\x0b'), "Hi There") ==
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+        "hmac 1");
+  CHECK(hmac_of("Jefe", "what do ya want for nothing?") ==
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        "hmac 2");
+  CHECK(hmac_of(std::string(131, '\xaa'), "Test Using Larger Than Block-Size Key - Hash Key First") ==
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+        "hmac 6");
+
+  // Messages: what is sealed opens again; any change, or another key, doesn't.
+  NetHeader h{NET_RX, 0x12345678, 0xcafebabe, 42};
+  std::vector<uint8_t> body = {1, 2, 3, 4, 5};
+  auto m = net_seal(h, body, "secret key");
+  NetHeader g{};
+  std::vector<uint8_t> b;
+  CHECK(net_open(m.data(), m.size(), "secret key", g, b), "open");
+  CHECK(g.type == NET_RX && g.sender == 0x12345678 && g.boot == 0xcafebabe && g.seq == 42 && b == body, "fields");
+  CHECK(!net_open(m.data(), m.size(), "other key", g, b), "other key");
+  for (size_t i = 0; i < m.size(); i++) {
+    auto t = m;
+    t[i] ^= 0x01;
+    CHECK(!net_open(t.data(), t.size(), "secret key", g, b), "byte %d changed", (int) i);
+  }
+  CHECK(!net_open(m.data(), m.size() - 1, "secret key", g, b), "cut short");
+  CHECK(!net_open(m.data(), 10, "secret key", g, b), "too short");
+
+  // Clock offset: node = master + 1000 ms, network delay 4 ms each way, one slow
+  // sample (a Wi-Fi retry) that mustn't count.
+  ClockSync cs;
+  CHECK(!cs.valid(), "empty");
+  cs.sample(10000, 11004, 10008);  // rtt 8: node time 11004 at master 10004
+  cs.sample(15000, 16150, 15300);  // rtt 300, delay all on the way there
+  CHECK(cs.valid() && cs.offset() == 1000 && cs.best_rtt() == 8 && cs.last_rtt() == 300, "%d %u %u", (int) cs.offset(),
+        (unsigned) cs.best_rtt(), (unsigned) cs.last_rtt());
+  cs.sample(20000, 1000, 20010);  // a slower sample with another offset: the fastest still counts
+  CHECK(cs.offset() == 1000 && cs.best_rtt() == 8, "kept the fastest");
+  ClockSync w;
+  w.sample(4294967290u, 5000, 6);  // master counter wraps during the round trip: rtt 12
+  CHECK(w.best_rtt() == 12 && w.offset() == 5000 - (int32_t) 4294967290u - 6, "%d", (int) w.offset());
+  w.sample(0, 0, 3000);  // too slow: ignored
+  CHECK(w.best_rtt() == 12, "slow sample ignored");
+
+  // A node restart: after reset() only the new boot's samples count, whatever
+  // slot the old ones had reached.
+  ClockSync r;
+  r.sample(1000, 50001010, 1020);  // offset 50000000, rtt 20
+  r.sample(6000, 50006005, 6010);  // rtt 10
+  r.sample(11000, 50011010, 11020);
+  r.reset();
+  CHECK(!r.valid(), "valid after reset");
+  r.sample(20000, 19910, 20020);  // the new boot: offset -100, rtt 20
+  CHECK(r.valid() && r.offset() == -100 && r.best_rtt() == 20, "after reset: %d %u", (int) r.offset(),
+        (unsigned) r.best_rtt());
+
+  // Radio choice: best signal, 4 dB hysteresis, only usable radios.
+  float rssi[3] = {-70, -62, -80};
+  bool ok[3] = {true, true, true};
+  CHECK(pick_radio(-1, rssi, ok, 3, 4) == 1, "best");
+  CHECK(pick_radio(0, rssi, ok, 3, 4) == 1, "8 dB better: switch");
+  rssi[1] = -67;
+  CHECK(pick_radio(0, rssi, ok, 3, 4) == 0, "3 dB better: stay");
+  ok[0] = false;
+  CHECK(pick_radio(0, rssi, ok, 3, 4) == 1, "current not usable");
+  bool none[3] = {false, false, false};
+  CHECK(pick_radio(0, rssi, none, 3, 4) == -1, "none usable");
+}
+
+// Every radiator's stored state has its own flash key, also with names that
+// differ only in the last character (before 1.1 those shared keys).
+static void test_pref_keys() {
+  std::vector<std::string> names = {"Hall", "Office", "Kitchen 1", "Kitchen 2", "R", "R1", "R11", "R12"};
+  for (char c = '0'; c <= '9'; c++)
+    for (const char *base : {"Room ", "Bedroom ", "Living room radiator "})
+      names.push_back(base + std::string(1, c));
+  for (char c = 'A'; c <= 'Z'; c++)
+    names.push_back(std::string("Room ") + c);
+  std::set<uint32_t> keys;
+  size_t n = 0;
+  for (const auto &name : names)
+    for (uint16_t kind = 0x5101; kind <= 0x5110; kind++, n++)
+      keys.insert(pref_key(kind, name));
+  CHECK(keys.size() == n, "%zu keys for %zu kinds of state", keys.size(), n);
+  // Changing the keys would lose everyone's stored state.
+  CHECK(pref_key(0x5101, "Hall") == 0xD784DC2Bu, "%08X", (unsigned) pref_key(0x5101, "Hall"));
+}
+
 int main(int argc, char **argv) {
   test_schedule_cases(argc > 1 ? argv[1] : "tests/schedule_cases.txt");
   test_schedule_details();
@@ -250,6 +400,8 @@ int main(int argc, char **argv) {
   test_units();
   test_frames();
   test_overrides();
+  test_net();
+  test_pref_keys();
   printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed == 0 ? 0 : 1;
 }

@@ -61,6 +61,17 @@ uint16_t crc16(const std::vector<uint8_t> &d, size_t from, size_t to);
 // A radiator's report of a timer set on it has one more tag, 5b = minutes: taken
 // out (the report then has the usual layout) and returned; 0 without it.
 int take_timer_tag(std::vector<uint8_t> &report);
+
+// A radiator's status report by its size: 36 bytes, 39 with a timer tag; 34 and
+// 37 from radiators that leave out the 0a 47 tag at the end.
+bool report_size_ok(size_t n);
+
+// A status report (after take_timer_tag) in the layout this firmware reads by
+// fixed offsets: df, 4b, 8a, e1 and da tags, then 0a 47 or nothing more.
+bool report_layout_ok(const std::vector<uint8_t> &report);
+// A radiator's report (df) during its own open-window detection: bits 1 and 3
+// of the df tag's first byte (df 2a ... instead of df 20 ...). Seen only then.
+bool report_window_open(const std::vector<uint8_t> &report);
 // A frame's payload as tags, "45=0009 4b=02c0 ...", for logging unknown devices.
 std::string decode_tags(const std::vector<uint8_t> &p);
 
@@ -70,5 +81,79 @@ uint16_t next_switch_minute(const std::vector<SchedulePoint> &schedule, uint16_t
 // A temporary change made at minute start, lasting until minute until (both of
 // the week; until == start means a whole week): has it ended at now_minute?
 bool override_expired(int start, int until, uint16_t now_minute);
+
+// ---------------------------------------------------------------------------
+// Several ESPs: a master (all the logic, the radiators, Home Assistant) and radio
+// nodes that forward every packet they hear and transmit what the master sends.
+// Messages go over UDP, signed with a key shared by all of them.
+
+static const uint16_t NET_PORT = 52868;
+static const size_t MAX_RADIOS = 8;  // the master's own radio and up to 7 nodes
+
+void sha256(const uint8_t *data, size_t len, uint8_t out[32]);
+void hmac_sha256(const std::string &key, const uint8_t *data, size_t len, uint8_t out[32]);
+
+enum NetType : uint8_t {
+  NET_DISCOVER = 1,  // master -> broadcast: nodes, say hello
+  NET_HELLO = 2,     // node -> master (or broadcast while it has none): name
+  NET_PING = 3,      // master -> node: master time, for the round trip and clock offset
+  NET_PONG = 4,      // node -> master: that time echoed, node time, frequency correction, name
+  NET_RX = 5,        // node -> master: a packet heard (node time, signal, bytes)
+  NET_TX = 6,        // master -> node: transmit these bytes (at a node time, or now)
+};
+
+struct NetHeader {
+  uint8_t type;
+  uint32_t sender;  // the sender's ID (a node: a hash of its name; the master: 0)
+  uint32_t boot;    // random at the sender's boot
+  uint32_t seq;     // counts up from 1 at boot: a replayed message is refused
+};
+
+// "CT" | version | type | sender | boot | seq | body | first 16 bytes of
+// HMAC-SHA256(key, everything before). Not encrypted: signed, so that nothing
+// else on the network can make an ESP transmit or feed it packets.
+std::vector<uint8_t> net_seal(const NetHeader &h, const std::vector<uint8_t> &body, const std::string &key);
+// False if it isn't one of ours, or the signature doesn't match.
+bool net_open(const uint8_t *data, size_t len, const std::string &key, NetHeader &h, std::vector<uint8_t> &body);
+
+// A node's clock against the master's, from ping/pong round trips: node time =
+// master time + offset. Taken from the fastest of the last 8 round trips (a slow
+// one, e.g. a Wi-Fi retry, says least about the offset). The clocks themselves
+// are never changed.
+class ClockSync {
+ public:
+  // t0: master sends the ping, t1: node time in the pong, t2: master gets the pong.
+  void sample(uint32_t t0, uint32_t t1, uint32_t t2);
+  bool valid() const { return this->n_ > 0; }
+  int32_t offset() const;     // node - master, ms
+  uint32_t best_rtt() const;  // ms, of the sample the offset comes from
+  uint32_t last_rtt() const { return this->last_rtt_; }
+  void reset() {
+    this->n_ = 0;
+    this->next_ = 0;  // samples are kept in s_[0 .. n_-1]: start again at 0
+    this->last_rtt_ = 0;
+  }
+
+ private:
+  struct Sample {
+    int32_t offset;
+    uint32_t rtt;
+  };
+  Sample s_[8]{};
+  int n_{0};
+  int next_{0};
+  uint32_t last_rtt_{0};
+};
+
+// Which radio transmits to a radiator: the one that hears it best (average
+// signal) among the usable ones; a different one only when it is at least
+// hysteresis_db better than the current. -1 if none is usable.
+int pick_radio(int current, const float *rssi, const bool *usable, size_t n, float hysteresis_db);
+
+// The flash key of one kind of a radiator's stored state. The kind comes before
+// the name: FNV-1 ends with an XOR of the last character, so names that differ
+// only there get hashes a few bits apart, and a kind XORed in after the name
+// (as before 1.1) made two radiators share keys.
+uint32_t pref_key(uint16_t kind, const std::string &name);
 
 }  // namespace esphome::clevertouch_radio

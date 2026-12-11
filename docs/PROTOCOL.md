@@ -17,7 +17,7 @@ the same register set.
 
 | Setting | Registers | Value |
 |---|---|---|
-| Frequency | FREQ2/1/0 = 21 65 6a, then FREQ1/0 rewritten to 65 e9 | **868.350 MHz** |
+| Frequency | FREQ2/1/0 = 21 65 6a, then FREQ1/0 rewritten to 65 e9 | **868.300 MHz** nominal; the E3 then tunes to 868.350 MHz (below) |
 | Modulation | MDMCFG2 = 13 | **GFSK**, no Manchester, 30/32 sync bits |
 | Data rate | MDMCFG4/3 = ca 83 | **38.383 kBaud** |
 | Deviation | DEVIATN = 34 | 19.04 kHz |
@@ -27,6 +27,14 @@ the same register set.
 | Packet | PKTCTRL0 = 05, PKTCTRL1 = 08, PKTLEN = ff | variable length, **hardware CRC on**, no whitening, no address filter |
 | PA | FREND0 = 10, PATABLE not written | default PATABLE 0xC6 |
 | Other | FSCTRL1=06 FSCTRL0=00 MCSM0=18 MCSM1=03 FOCCFG=16 BSCFG=6c AGCCTRL2/1/0=43 40 91 FSCAL3..0=e9 2a 00 1f FREND1=56 TEST2/1/0=81 35 09 | |
+
+**Frequency.** The E3's first frequency setting, `21 65 6a`, is exactly
+868.300 MHz, which is also what its manual says. It rewrites it to `65 e9`
+(868.350 MHz, a fixed value) only after a check of its own radio hardware,
+presumably for a board version whose crystal runs low. Measured with two
+CC1101 modules, the radiators are at about 868.30 MHz and that E3 at about
+868.31 MHz. So 868.30 MHz is where the radiators are; version 1.0 of this
+component (and earlier versions of this document) used the E3's 868.35.
 
 CC1101 modules' crystals are often tens of kHz off. With the E3's 102 kHz
 filter an uncalibrated module may hear only some senders; the component starts
@@ -47,6 +55,16 @@ correction, and then narrows to 102 kHz.
   ID in its radiator settings ("Device ID") in exactly this form. The
   controller has its own ID, and a radiator only accepts the controller it was
   paired to; any device can send as that ID.
+- **The ID carries the device type:** the first byte is the family (`f1`, or
+  `d0` for Watts Vision devices, below), and the top 4 bits of the second byte
+  the type within it. The E3 takes the type from every sender as the ID's top
+  12 bits: all the radiators here are `f11…` (radiator), the E3 itself `…4…`
+  (central unit); the rest, 20 bits, is a serial number. The `a` in the
+  radiators' `f11a…` is part of the serial; the E3 treats any `f11x` as a
+  radiator.
+- **The controller has one ID with two first bytes:** the E3 here is
+  `d04f8b6c` and sends as `f14f8b6c` to radiators, as `d04f8b6c` to `d0`
+  devices. It recognises frames addressed to it by the last three bytes only.
 
 Example, a poll from controller `f14f8b6c` to radiator `f11a6571`
 (the length byte `0d` is added by the radio driver):
@@ -100,7 +118,7 @@ Controller `45`:
 | `5b` | u16 | from the controller: minutes left of a running timer, else `00 78` = 120. From the radiator only in the report of a timer set on it (below): minutes chosen |
 | `8e` | 3 bytes | `00 00 84` to radiators. For Watts thermostats the first two bytes are the installer's setpoint range in whole °C and the low two bits of the third select the regulating sensor (0 room, 1 floor, 2 floor-limited, 3 air). To radiators, bit 6 of the third byte = adaptive start (ITCS) on (`c4`), bit 5 = pre-heating now (`e4`). Sending `84` is safe |
 | `45` (first tag of a `45` frame) | u16 BE | **room temperature offset in 0.1 °F**, set per radiator in the E3: signed (two's complement): +0.5 °C sent as `45 00 09` (0.9 °F), −0.5 °C as `45 ff f7`. The radiator's reported `4b` doesn't change; it presumably shifts its regulation. The E3's min/max temperature settings are not sent at all: they only limit the E3's own menu |
-| `0a` | u8 | `47` on all radiators seen; meaning unknown |
+| `0a` | u8 | `47` on all radiators seen here; meaning unknown. One user's radiators leave this tag out (reports of 34 bytes, 37 with a timer), the rest of the layout the same |
 | `3b` `4c` `cc` | — | zeros in every radiator capture. For Watts thermostats: `4c` = diagnostic code and warning flags, `cc` = two floor-limit temperatures |
 
 ### Modes
@@ -198,8 +216,9 @@ The radiator doesn't pair with just any controller ID: a beacon from
 `f1686ad8` was ignored (two factory-reset radiators, over a minute each), from
 `f14f6ad8` and `f14f8b6c` they joined within 5 s (the E3 here is `f14f8b6c`,
 the radiators `f11a....`). The ESP was calibrated in all of these: the
-radiators' frames arrived within 5 kHz. Which part of the ID it checks isn't
-known; staying in the E3's `f14f` range works.
+radiators' frames arrived within 5 kHz. That fits the IDs' device type
+(above): `f14…` is a central unit, `f16…` isn't. Whether a radiator checks
+only those 12 bits isn't known; staying in the E3's `f14f` range works.
 
 How much frequency error the radiator's receiver tolerates isn't known. The
 early fresh-install attempts with an uncalibrated module (46 kHz off) also used
@@ -228,7 +247,13 @@ to frost protection by itself and reported
 that is mode `02`, 7.0 °C, power 0. Against its normal `df 20 30 00 40`, bits 1
 and 3 of the first byte and bit 1 of the third byte are set (the latter was also
 seen when auto was chosen on the radiator, below); the "changed on the
-radiator" bit (2nd byte, bit 0) is not. A `45` with the wanted mode
+radiator" bit (2nd byte, bit 0) is not. In about 1 800 logged reports from
+seven radiators the first byte was `20` in every report but these, so the
+component reads bit 1 or 3 of it as "window open" (its "Open window" sensor).
+
+The radiator doesn't report by itself when a detection starts or ends: it
+shows in its next regular report (every 2.5–4 min), or in the answer to a
+`19` poll (seen in two tests). A `45` with the wanted mode
 (comfort) was acknowledged with `01`, but the `df` after it and the next
 regular report, four minutes later, still said mode `02`. Eight minutes after
 the first one it reported comfort again (in two earlier cases after four). So
@@ -249,37 +274,69 @@ reports hasn't been captured.
 
 ## Several nodes
 
-For houses where one radio doesn't reach every radiator. Designed, not built.
+For houses where one radio doesn't reach every radiator. Answers are addressed
+to one radiator and carry only the controller ID, so any radio can transmit as
+the controller for any radiator, without re-pairing; and the window for an
+answer (about 0.1–0.4 s after the report, up to ~1 s accepted) leaves room for
+a hop over the home network.
 
-Answers are addressed to one radiator and carry only the controller ID, so any
-node can transmit as the controller for any radiator, without re-pairing. A
-`45` is built from the radiator's `df` (echoed fields) plus controller state
-(setpoint/mode `94`, timer `5b`, clock `b2`), so a node that has the state can
-answer on its own. To keep the network out of the ~0.12 s answer path:
+The component uses that with one master and radio nodes (README, "Large
+houses"): nodes forward every packet they hear to the master and transmit what
+it sends; the master does everything else and transmits to each radiator via
+the radio that hears it best (average signal, 4 dB hysteresis).
 
-- One master (also a full node, facing Home Assistant) holds the state and the
-  schedules, and pushes setpoints and modes to every node. Not time-critical.
-- Every node reports the signal it hears from each radiator; the master gives
-  each radiator an order of nodes, best signal first (radio paths are
-  reciprocal). Change the order only between report cycles, with hysteresis.
-- On a `df`, rank 1 answers at once; rank 2 after ~150 ms if it has not heard a
-  `45` to that radiator by then; rank 3 after ~300 ms, and so on. The radiator
-  repeats an unanswered report anyway.
-- The node that owns a radiator runs its change procedure; the others stay
-  quiet for that radiator.
-- Pairing through any node: in pairing mode all nodes beacon in turn
-  (staggered slots); every node that hears a join request reports radiator ID
-  and signal to the master, which tells the best node to send the accept.
+**Between the ESPs** (the component's own messages, UDP port 52868):
+
+    "CT" | version 01 | type | sender (4) | boot (4) | seq (4) | body | HMAC-SHA256 tag (first 16 bytes)
+
+The tag is over everything before it, with the key all ESPs share; a message
+with another tag is ignored. `sender` is 0 for the master and a hash of the
+node's name for a node; `boot` is random at each start, and `seq` counts up
+from there. Numbers are big-endian; times are each ESP's own millisecond
+counter.
+
+A recorded message sent again is refused. Within a boot, by `seq`. Across
+boots, by challenges: a node's hello and pong carry a nonce (a random number,
+new every 30 s, the last three valid) that every ping and tx must echo; the
+master accepts a node's new boot only from a pong that echoes the time of the
+ping it sent that boot a moment before.
+
+| Type | From → to | Body |
+|---|---|---|
+| 1 discover | master → broadcast | none: nodes answer with a hello |
+| 2 hello | node → master (broadcast while it has none) | nonce, name length, name |
+| 3 ping | master → node | the node's boot, its nonce, master time, last round trip (ms) |
+| 4 pong | node → master | the master's boot, its time echoed, node time, frequency correction (0.1 kHz), flags (bit 0 calibrated, bit 1 transmits: not in its first 30 s), nonce, name length, name |
+| 5 rx | node → master | node time when heard, RSSI, LQI, frequency offset (0.1 kHz), length, the packet (with its length byte) |
+| 6 tx | master → node | the node's boot, its nonce, node time to send at (0 = now), length, the frame |
+
+From a ping and its pong the master gets the round trip and the node's clock
+offset (taken from the fastest of the last 8 round trips); it converts the
+times nodes report to its own, and the time to send an answer to the node's.
+The same packet from several radios within 250 ms is one; the master handles
+it 50 ms after it was first heard, so all copies are in, in the order heard.
+Frames the master or a node sent, heard by another of its radios, are dropped
+(else they would look like another controller).
 
 ## Watts Vision
 
-Published thermostat frames of Watts' Vision wireless system (rtl_433, below)
-have the same layout as the frames here: the `c6` byte, the CRC and the tags.
-Their device IDs start with `d0`, which matches the E3's second pairing beacon
-form, so the Touch E3 may well work with both families: `f1` radiators and `d0`
-devices. Only those published thermostat frames were compared. Watts Vision
-receivers and central units, and pairing, have not been looked at, and nothing
-was tested on Watts Vision hardware.
+The Touch E3 and Watts' Vision central unit **BT-CT02** are the same product:
+their firmware update packages have the same files in the same layout (one of
+them identical), the same screen texts, and a brand setting (Watts, Rettig,
+Zewotherm, Walter Meier, Cordivari, Frico). So the E3 works with both
+families: `f1` radiators and Watts' `d0` devices. Hence its two pairing beacon
+forms, and its two first bytes of the one controller ID (above). A manual of
+the newer **BT-CT03** shows a central ID `D0 4F 49 DB`, the same scheme as the
+E3's `d04f8b6c`, and it lists the older Vision devices as compatible, so the
+radio side is the same there too.
+
+Device types the E3 knows in the `d0` family (the ID's top 12 bits): `d000`,
+`d010`, `d020`, `d030`, `d090`, `d0b0`, `d0c0`, `d0e0`, `d0f0`, `d100`, `d120`,
+`d130`. `d030` is a thermostat (the example below); `d090` is what that
+thermostat reported to, presumably a receiver. Which product the others are
+isn't known. The E3 answers `d0` devices with `8d` / `8a` in place of the
+radiators' `97` / `94`, and checks a pairing device's type against the kind
+chosen in its pairing menu. Nothing has been tested on Watts Vision hardware.
 
 rtl_433 has a receive-only decoder for Watts Vision thermostats
 ([watts_vision.c](https://github.com/merbanan/rtl_433/blob/master/src/devices/watts_vision.c),
@@ -301,5 +358,6 @@ What the constant fields mean (`3b`, the `0a 47` at the end of reports, the
 `c6` byte); how a double-panel radiator fills the two counters (the component
 assumes counter 2 runs at full power for the back panel and splits the power
 40 / 60 front / back, from the radiator manual's output figures); what the
-radiator does with the adaptive-start bits in `8e`; which of the status bits
-below means "open window".
+radiator does with the adaptive-start bits in `8e`; whether the two
+open-window bits (bits 1 and 3 of the `df` tag's first byte) mean different
+things.

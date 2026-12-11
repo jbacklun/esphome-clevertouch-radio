@@ -8,9 +8,13 @@
 #include <cstring>
 
 #include "esphome/core/alloc_helpers.h"
+#include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#ifdef USE_NETWORK
+#include "esphome/components/network/util.h"
+#endif
 
 namespace esphome::clevertouch_radio {
 
@@ -38,6 +42,17 @@ static const uint32_t POLL_SPACING_MS = 200;
 static const uint32_t POLLS_A_TICK = 5;
 // Reports come every 2.5-4 min.
 static const uint32_t REPORTING_MS = 1200000;
+
+// Several ESPs.
+static const uint32_t RX_HOLD_MS = 50;          // the master waits this long for other radios' copies
+static const uint32_t RX_SAME_MS = 250;         // copies of one packet (a radiator's repeat comes after 500)
+static const uint32_t ECHO_MS = 5000;           // a frame the system sent, heard back by another radio
+static const uint32_t NODE_ALIVE_MS = 20000;    // a node without a pong this long isn't used
+static const uint32_t MASTER_LOST_MS = 15000;   // a node without a ping this long looks for the master
+static const uint32_t LINK_FRESH_MS = 1800000;  // a radio that hasn't heard a radiator for 30 min isn't its path
+static const uint32_t NODE_TX_STALE_MS = 1500;  // a node drops a frame that comes this late
+static const float LINK_HYSTERESIS_DB = 4.0f;
+static const uint16_t LAST_OLD_KIND = 0x5108;  // stored state that 1.0 had too, under other keys (open_pref)
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -117,13 +132,31 @@ void ClevertouchTempNumber::control(float value) { this->radiator_->on_temp_numb
 void ClevertouchPairSwitch::write_state(bool state) { this->radiator_->on_pair_switch(state); }
 void ClevertouchSeqSwitch::write_state(bool state) { this->radiator_->on_seq_switch(state); }
 void ClevertouchRecalButton::press_action() { this->hub_->recalibrate(); }
+void ClevertouchPollButton::press_action() { this->hub_->poll_all(); }
+void ClevertouchPollIntervalNumber::control(float value) { this->hub_->on_poll_interval(value); }
 
 // ---------------------------------------------------------------------------
 // Radiator
 
-void ClevertouchRadiator::setup_radiator(uint32_t hash) {
-  this->store_pref_ = global_preferences->make_preference<RadiatorStore>(hash ^ 0x5101, true);
-  bool loaded = this->store_pref_.load(&this->store_);
+// Opens one kind of a radiator's stored state and loads it. State stored before
+// 1.1 is taken over from its old key, once. Radiators with names that differ
+// only in the last character could share such a key; what is there then belongs
+// to one of them, and as every kind had its own size, the other doesn't load it.
+template<typename T> static bool open_pref(ESPPreferenceObject &pref, uint16_t kind, const char *name, T *out) {
+  pref = global_preferences->make_preference<T>(pref_key(kind, name), true);
+  if (pref.load(out))
+    return true;
+  if (kind > LAST_OLD_KIND)
+    return false;  // new in 1.1
+  auto old = global_preferences->make_preference<T>(fnv1_hash(std::string("yali_radio_") + name) ^ kind, true);
+  if (!old.load(out))
+    return false;
+  pref.save(out);
+  return true;
+}
+
+void ClevertouchRadiator::setup_radiator() {
+  bool loaded = open_pref(this->store_pref_, 0x5101, this->label_, &this->store_);
   if (!loaded || this->store_.valid != 1) {
     uint32_t paired = loaded ? this->store_.radio_id : 0;
     this->store_ = RadiatorStore{};
@@ -136,9 +169,8 @@ void ClevertouchRadiator::setup_radiator(uint32_t hash) {
   }
 
   // Schedule: the stored points, else the YAML.
-  this->points_pref_ = global_preferences->make_preference<PointsStore>(hash ^ 0x5105, true);
   PointsStore ps{};
-  if (this->points_pref_.load(&ps) && ps.n <= MAX_POINTS) {
+  if (open_pref(this->points_pref_, 0x5105, this->label_, &ps) && ps.n <= MAX_POINTS) {
     this->schedule_.assign(ps.pts, ps.pts + ps.n);
   } else {
     std::string err;
@@ -152,10 +184,9 @@ void ClevertouchRadiator::setup_radiator(uint32_t hash) {
   this->publish_day_texts_();
 
   // A temporary change in Auto from before the reboot (dropped once its switch point has passed).
-  this->override_pref_ = global_preferences->make_preference<OverrideStore>(hash ^ 0x5104, true);
   OverrideStore ov{};
-  if (this->override_pref_.load(&ov) && ov.valid == 1 && ov.sched_hash == this->sched_hash_ &&
-      (ov.byte == 0x08 || ov.byte == 0x0b)) {
+  if (open_pref(this->override_pref_, 0x5104, this->label_, &ov) && ov.valid == 1 &&
+      ov.sched_hash == this->sched_hash_ && (ov.byte == 0x08 || ov.byte == 0x0b)) {
     this->override_ = true;
     this->override_level_ = ov.level;
     this->override_byte_ = ov.byte;
@@ -163,17 +194,30 @@ void ClevertouchRadiator::setup_radiator(uint32_t hash) {
     this->override_until_ = ov.until;
   }
 
-  // A timer set on the radiator (its end is checked in refresh_).
-  this->timer_pref_ = global_preferences->make_preference<TimerStore>(hash ^ 0x5108, true);
+  // A timer: a boost, or one set on the radiator (its end is checked in refresh_).
   TimerStore ts{};
-  if (this->timer_pref_.load(&ts)) {
+  if (open_pref(this->timer_pref_, 0x5108, this->label_, &ts)) {
     this->timer_end_ = ts.end;
     this->timer_level_ = ts.level;
   }
 
+  // The boost preset's temperature and time: as last set, else the YAML's.
+  if (!open_pref(this->boost_pref_, 0x5109, this->label_, &this->boost_) || this->boost_.valid != 1 ||
+      this->boost_.minutes == 0)
+    this->boost_ = BoostStore{(uint16_t) c_to_f10(this->default_boost_), this->default_boost_minutes_, 1};
+  this->boost_.set = (uint16_t) this->clamp_set_(this->boost_.set);
+  this->save_boost_();
+
+  // The controller it reports to. It only takes frames from that ID, also the
+  // polls after boot, and it isn't always this ESP's own (paired with another
+  // ESP before).
+  if (!open_pref(this->ctrl_pref_, 0x510A, this->label_, &this->ctrl_store_))
+    this->ctrl_store_ = CtrlStore{};
+  if (this->ctrl_store_.radio_id != 0 && this->ctrl_store_.radio_id == this->radio_id())
+    this->ctrl_id_ = this->ctrl_store_.ctrl_id;
+
   // Energy as a double: a float stops adding small amounts after a few thousand kWh.
-  this->energy_pref_ = global_preferences->make_preference<double>(hash ^ 0x5107, true);
-  if (!this->energy_pref_.load(&this->kwh_) || !std::isfinite(this->kwh_))
+  if (!open_pref(this->energy_pref_, 0x5107, this->label_, &this->kwh_) || !std::isfinite(this->kwh_))
     this->kwh_ = 0;
   this->kwh_saved_ = this->kwh_;
   if (this->energy_sensor_ != nullptr)
@@ -184,8 +228,7 @@ void ClevertouchRadiator::setup_radiator(uint32_t hash) {
   this->store_.reduced_set = this->clamp_set_(this->store_.reduced_set);
   this->store_.frost_set = this->clamp_set_(this->store_.frost_set);
 
-  this->offset_pref_ = global_preferences->make_preference<int16_t>(hash ^ 0x5106, true);
-  if (!this->offset_pref_.load(&this->offset_f10_))
+  if (!open_pref(this->offset_pref_, 0x5106, this->label_, &this->offset_f10_))
     this->offset_f10_ = 0;
   if (this->offset_number_ != nullptr)
     this->offset_number_->publish_state(unit_fahrenheit() ? this->offset_f10_ / 10.0f
@@ -231,8 +274,8 @@ climate::ClimateTraits ClevertouchRadiator::traits() {
   auto traits = climate::ClimateTraits();
   traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE | climate::CLIMATE_SUPPORTS_ACTION);
   traits.set_supported_modes({climate::CLIMATE_MODE_OFF, climate::CLIMATE_MODE_HEAT, climate::CLIMATE_MODE_AUTO});
-  traits.set_supported_presets(
-      {climate::CLIMATE_PRESET_COMFORT, climate::CLIMATE_PRESET_ECO, climate::CLIMATE_PRESET_AWAY});
+  traits.set_supported_presets({climate::CLIMATE_PRESET_COMFORT, climate::CLIMATE_PRESET_ECO,
+                                climate::CLIMATE_PRESET_AWAY, climate::CLIMATE_PRESET_BOOST});
   traits.set_visual_min_temperature(this->min_c_);
   traits.set_visual_max_temperature(this->max_c_);
   traits.set_visual_target_temperature_step(0.5f);
@@ -252,6 +295,24 @@ void ClevertouchRadiator::control(const climate::ClimateCall &call) {
   auto mode = call.get_mode();
   auto preset = call.get_preset();
   auto temp = call.get_target_temperature();
+  bool boost = preset.has_value() && *preset == climate::CLIMATE_PRESET_BOOST;
+  if (temp.has_value() && !mode.has_value() && !preset.has_value() && this->timer_end_ != 0) {
+    // Only the temperature, during a boost (or a timer set on the radiator):
+    // that boost's temperature, and it keeps running.
+    float c = std::max(this->min_c_, std::min(this->max_c_, round_half(*temp)));
+    this->timer_level_ = level_of_set(c_to_f10(c));
+    this->save_timer_();
+    ESP_LOGI(TAG, "%s: boost temperature now %.1f C", this->label_, c);
+    this->hub_->refresh_(this, time_ok, minute);
+    this->publish_climate_();
+    return;
+  }
+  if (boost && !time_ok) {
+    ESP_LOGW(TAG, "%s: boost needs the clock; not started", this->label_);
+    this->publish_climate_();
+    return;
+  }
+  // Anything else ends a boost (or a timer set on the radiator); preset boost starts a new one.
   this->clear_timer_();
   if (mode.has_value()) {
     switch (*mode) {
@@ -292,11 +353,15 @@ void ClevertouchRadiator::control(const climate::ClimateCall &call) {
         this->store_.mode = RAD_FROST;
         this->clear_override_();
         break;
-      default:
+      default:  // boost: below, on top of the mode (which comes back afterwards)
         break;
     }
   }
-  if (temp.has_value()) {
+  int boost_set = this->boost_.set;
+  if (temp.has_value() && boost) {
+    // Boost with a temperature: this boost's (the Boost temperature number stays).
+    boost_set = c_to_f10(std::max(this->min_c_, std::min(this->max_c_, round_half(*temp))));
+  } else if (temp.has_value()) {
     // Like the radiator's buttons: the temperature of the preset in force.
     int s = c_to_f10(std::max(this->min_c_, std::min(this->max_c_, round_half(*temp))));
     switch (this->store_.mode) {
@@ -315,6 +380,9 @@ void ClevertouchRadiator::control(const climate::ClimateCall &call) {
         break;
     }
   }
+  if (boost && this->set_timer_(level_of_set(boost_set), this->boost_.minutes))
+    ESP_LOGI(TAG, "%s: boost %.1f C for %u min", this->label_, round_half(f10_to_c(boost_set)),
+             (unsigned) this->boost_.minutes);
   this->store_.valid = 1;
   this->save_();
   this->hub_->refresh_(this, time_ok, minute);
@@ -330,6 +398,25 @@ void ClevertouchRadiator::save_() {
     if (n != nullptr && (!n->has_state() || n->state != c))
       n->publish_state(c);
   }
+}
+
+void ClevertouchRadiator::set_ctrl_id_(uint32_t id) {
+  this->ctrl_id_ = id;
+  if (this->ctrl_store_.radio_id == this->radio_id() && this->ctrl_store_.ctrl_id == id)
+    return;
+  this->ctrl_store_ = CtrlStore{this->radio_id(), id};
+  this->ctrl_pref_.save(&this->ctrl_store_);
+}
+
+void ClevertouchRadiator::save_boost_() {
+  this->boost_pref_.save(&this->boost_);
+  auto *n = this->temp_numbers_[TEMP_BOOST];
+  float c = shown_temp(this->boost_.set);
+  if (n != nullptr && (!n->has_state() || n->state != c))
+    n->publish_state(c);
+  auto *m = this->boost_time_number_;
+  if (m != nullptr && (!m->has_state() || m->state != this->boost_.minutes))
+    m->publish_state(this->boost_.minutes);
 }
 
 void ClevertouchRadiator::publish_climate_() {
@@ -381,14 +468,17 @@ void ClevertouchRadiator::publish_climate_() {
   }
   if (set == SET_OFF)  // a schedule's "off"
     set = this->store_.comfort_set;
-  // A timer, in any mode (also off): its temperature, no preset.
-  bool timer = !(this->hub_->e3_active() && this->e3_valid_) && this->timer_end_ != 0;
+  // A boost (or a timer set on the radiator), in any mode (also off): its
+  // temperature, preset boost. Also an E3's timer while it is in charge.
+  bool e3 = this->hub_->e3_active() && this->e3_valid_;
+  bool timer = !e3 && this->timer_end_ != 0;
   if (timer) {
     if (m == RAD_OFF)
       this->mode = climate::CLIMATE_MODE_HEAT;
-    preset = climate::CLIMATE_PRESET_NONE;
     set = this->point_set_(this->timer_level_);
   }
+  if (timer || (e3 && this->e3_byte_ == 0x04))
+    preset = climate::CLIMATE_PRESET_BOOST;
   this->set_preset_(preset);
   this->target_temperature = round_half(f10_to_c(set));
   this->current_temperature = this->room_c_;
@@ -621,6 +711,18 @@ void ClevertouchRadiator::on_limit_index(size_t index) {
 }
 
 void ClevertouchRadiator::on_temp_number(TempKind kind, float value) {
+  if (kind == BOOST_TIME || kind == TEMP_BOOST) {
+    // For the next boost (a running one keeps its own); nothing is sent, so
+    // also while an E3 is in charge.
+    if (kind == BOOST_TIME) {
+      this->boost_.minutes = (uint16_t) std::max(5L, std::min(1440L, lroundf(value)));
+    } else {
+      int s = c_to_f10(round_half(unit_fahrenheit() ? (value - 32.0f) * 5.0f / 9.0f : value));
+      this->boost_.set = (uint16_t) this->clamp_set_(s);
+    }
+    this->save_boost_();
+    return;
+  }
   if (this->hub_->e3_active()) {
     ESP_LOGW(TAG, "%s: another controller (the E3) is in charge; change ignored", this->label_);
     auto *n = kind == TEMP_OFFSET ? this->offset_number_ : this->temp_numbers_[kind];
@@ -710,13 +812,14 @@ void ClevertouchRadiator::save_override_() {
   this->override_pref_.save(&ov);
 }
 
-void ClevertouchRadiator::set_timer_(uint8_t level, int minutes) {
+bool ClevertouchRadiator::set_timer_(uint8_t level, int minutes) {
   uint32_t now = this->hub_->utc_();
   if (now == 0)
-    return;  // no clock yet
+    return false;  // no clock yet
   this->timer_end_ = now + minutes * 60;
   this->timer_level_ = level;
   this->save_timer_();
+  return true;
 }
 
 void ClevertouchRadiator::clear_timer_() {
@@ -733,7 +836,7 @@ void ClevertouchRadiator::save_timer_() {
   this->timer_pref_.save(&ts);
 }
 
-// "timer 17.0 °C until 12:57", "... until Fri 12:57", "... until 2027-01-08 12:57".
+// "boost 17.0 °C until 12:57", "... until Fri 12:57", "... until 2027-01-08 12:57".
 std::string ClevertouchRadiator::timer_text_() const {
   ESPTime end = ESPTime::from_epoch_local(this->timer_end_);
   std::string when = format_time(end.hour * 60 + end.minute);
@@ -743,7 +846,7 @@ std::string ClevertouchRadiator::timer_text_() const {
     when = str_sprintf("%04d-%02d-%02d ", (int) end.year, (int) end.month, (int) end.day_of_month) + when;
   else if (end.day_of_week != today.day_of_week)
     when = std::string(DAY_NAMES[(end.day_of_week + 5) % 7]) + " " + when;
-  return "timer " + this->level_text_(this->timer_level_) + " until " + when;
+  return "boost " + this->level_text_(this->timer_level_) + " until " + when;
 }
 
 std::string ClevertouchRadiator::level_text_(uint8_t level) const {
@@ -838,13 +941,19 @@ void ClevertouchRadiator::on_pair_switch(bool on) {
 
 void ClevertouchHub::setup() {
   this->boot_ms_ = millis();
+  this->boot_id_ = random_uint32();
+  if (this->net_node_) {
+    this->self_id_ = std::max<uint32_t>(1, fnv1_hash(App.get_name().c_str()));
+    this->nonces_[0] = std::max<uint32_t>(1, random_uint32());
+  }
   // "Control radiators" as its restore_mode says (by default: off after a first
   // flash, then the last state); a switch only restores when asked to.
   if (this->control_switch_ != nullptr)
     this->control_switch_->publish_state(this->control_switch_->get_initial_state_with_restore_mode().value_or(false));
   // The stored-state keys keep the component's first name ("yali_radio_..."):
-  // changing them would make every existing install forget its schedules,
-  // pairings, temperatures and frequency correction.
+  // changing them would make every existing install forget its frequency
+  // correction and controller ID. (The radiators' keys did change, in 1.1: see
+  // open_pref.)
   this->cal_pref_ = global_preferences->make_preference<CalStore>(fnv1_hash("yali_radio_cal"), true);
   if (!this->cal_pref_.load(&this->cal_))
     this->cal_ = {0, false};
@@ -885,8 +994,21 @@ void ClevertouchHub::setup() {
     this->ctrl_pref_.save(&this->learned_controller_id_);
   }
   this->publish_controller_id_();
+  // Poll interval: as last set in Home Assistant, unless the YAML's value has
+  // changed since (then the YAML's).
+  this->poll_pref_ = global_preferences->make_preference<PollStore>(fnv1_hash("yali_radio_pollint"), true);
+  PollStore ps{};
+  if (this->poll_pref_.load(&ps) && ps.yaml_seconds == this->poll_interval_yaml_s_) {
+    this->poll_interval_s_ = ps.seconds;
+  } else {
+    this->poll_interval_s_ = this->poll_interval_yaml_s_;
+    ps = {(uint16_t) this->poll_interval_s_, (uint16_t) this->poll_interval_yaml_s_};
+    this->poll_pref_.save(&ps);
+  }
+  if (this->poll_interval_number_ != nullptr)
+    this->poll_interval_number_->publish_state(this->poll_interval_s_);
   for (auto *r : this->radiators_)
-    r->setup_radiator(fnv1_hash(std::string("yali_radio_") + r->label()));
+    r->setup_radiator();
   this->radio_->register_listener(this);
   if (this->shadow_ok_sensor_ != nullptr)
     this->shadow_ok_sensor_->publish_state(0);
@@ -901,6 +1023,15 @@ void ClevertouchHub::setup() {
 
 void ClevertouchHub::dump_config() {
   ESP_LOGCONFIG(TAG, "CleverTouch radio:");
+  if (this->net_node_) {
+    ESP_LOGCONFIG(TAG, "  Radio node (UDP port %u), master %s", (unsigned) this->net_port_,
+                  this->master_ip_cfg_ != 0 ? ip_text(this->master_ip_cfg_).c_str() : "found on the network");
+    ESP_LOGCONFIG(TAG, "  Frequency: %.3f MHz (from the cc1101 YAML), correction %.1f kHz (%s)", this->base_hz_ / 1e6f,
+                  this->cal_.corr / 1000, this->cal_.ready ? "calibrated" : "not calibrated yet");
+    return;
+  }
+  if (this->net_master_)
+    ESP_LOGCONFIG(TAG, "  Master of radio nodes (UDP port %u)", (unsigned) this->net_port_);
   ESP_LOGCONFIG(TAG, "  Controller ID: %08X (%s)", (unsigned) this->own_id_(),
                 this->config_controller_id_ != 0    ? "from the YAML"
                 : this->learned_controller_id_ != 0 ? "learned"
@@ -908,6 +1039,11 @@ void ClevertouchHub::dump_config() {
   ESP_LOGCONFIG(TAG, "  Reply delay: %u ms", (unsigned) this->reply_delay_ms_);
   ESP_LOGCONFIG(TAG, "  Frequency: %.3f MHz (from the cc1101 YAML), correction %.1f kHz (%s)", this->base_hz_ / 1e6f,
                 this->cal_.corr / 1000, this->cal_.ready ? "calibrated" : "not calibrated yet");
+  if (this->poll_interval_s_ > 0)
+    ESP_LOGCONFIG(TAG, "  Poll interval: %u s (a radiator not heard for that long is polled)",
+                  (unsigned) this->poll_interval_s_);
+  if (this->radiators_.empty())
+    ESP_LOGCONFIG(TAG, "  No radiators configured: listening only");
   for (auto *r : this->radiators_) {
     ESP_LOGCONFIG(TAG, "  Radiator %s: radio ID %08X, %.0f W, %s panel, %u schedule points", r->label(),
                   (unsigned) r->radio_id(), r->watts_, r->front_share_ < 1.0f ? "double" : "single",
@@ -991,7 +1127,7 @@ void ClevertouchHub::refresh_(ClevertouchRadiator *r, bool time_ok, uint16_t min
     return;  // the E3 decides (mirrored), or the radiator's state isn't known yet
   if (r->timer_end_ != 0 && time_ok && this->utc_() >= r->timer_end_) {
     r->clear_timer_();
-    ESP_LOGI(TAG, "%s: timer over", r->label());
+    ESP_LOGI(TAG, "%s: boost over", r->label());
   }
   if (r->override_ && time_ok && !r->schedule_.empty()) {
     if (r->override_start_ < 0) {
@@ -1023,6 +1159,12 @@ void ClevertouchHub::on_shutdown() {
 }
 
 void ClevertouchHub::tick_() {
+  if (this->net_node_) {
+    this->node_tick_();
+    return;
+  }
+  if (this->net_master_)
+    this->master_tick_();
   uint32_t now = millis();
   uint16_t minute;
   ESPTime t;
@@ -1049,6 +1191,8 @@ void ClevertouchHub::tick_() {
     st = std::string("pairing ") + this->pairing_->label() + ": put the radiator in pairing mode";
   else if (!this->notice_.empty())
     st = this->notice_;
+  else if (this->radiators_.empty())
+    st = "listening only (no radiators configured)";
   else if (this->e3_active())
     st = "E3 active (monitoring)";
   else if (this->control_switch_ == nullptr || !this->control_switch_->state)
@@ -1076,10 +1220,11 @@ void ClevertouchHub::tick_() {
   // for 10 min (radiators report every 2.5-4 min), scan +-150 kHz, 5 min each.
   // Only with a radiator to hear (one with a radio ID) and not while pairing:
   // before the first pairing, without an E3, silence is normal, and a scan
-  // would tune away from the radiator about to be paired.
+  // would tune away from the radiator about to be paired. With radio nodes, only
+  // for radiators this ESP's own radio has heard: the nodes may hear the rest.
   bool expect_rx = false;
   for (auto *r : this->radiators_)
-    expect_rx |= r->radio_id() != 0;
+    expect_rx |= r->radio_id() != 0 && (!this->net_master_ || r->heard_here_);
   if (!this->cal_applied_) {
     if (now - this->boot_ms_ > 30000) {
       this->cal_applied_ = true;
@@ -1118,6 +1263,31 @@ void ClevertouchHub::tick_() {
         this->boot_poll_ms_ = now;
         break;
       }
+    }
+  }
+
+  // Poll interval: a radiator not heard for that long is polled (its own
+  // reports come every 2.5-4 min, so only up to 4 min makes sense). The one
+  // waiting longest first, and at most one poll every 4 s in all, which keeps
+  // the polls under 0.5 % airtime (the band allows 1 %) with any number of
+  // radiators. Only radiators heard in the last 20 min (not one switched off),
+  // and not one whose change is being pushed (that polls anyway).
+  if (this->poll_interval_s_ > 0 && tx && now - this->interval_poll_ms_ >= 4000) {
+    uint32_t iv = this->poll_interval_s_ * 1000;
+    ClevertouchRadiator *due = nullptr;
+    for (auto *r : this->radiators_) {
+      if (r->radio_id() == 0 || r->last_df_ms_ == 0 || r->pend_ms_ != 0 || r->join_ms_ != 0)
+        continue;
+      if (now - r->last_df_ms_ < iv || (r->interval_poll_ms_ != 0 && now - r->interval_poll_ms_ < iv))
+        continue;
+      if (due == nullptr || (int32_t) (r->last_df_ms_ - due->last_df_ms_) < 0)
+        due = r;
+    }
+    if (due != nullptr) {
+      due->interval_poll_ms_ = std::max<uint32_t>(1, now);
+      this->interval_poll_ms_ = now;
+      ESP_LOGD(TAG, "%s: polling (no report for %u s)", due->label(), (unsigned) ((now - due->last_df_ms_) / 1000));
+      this->send_poll_(due, 0);
     }
   }
 
@@ -1220,7 +1390,13 @@ void ClevertouchHub::tick_() {
       }
       e.insert(e.end(), {0x00, 0x00, 0x03, 0x04});
       append_crc(e);
-      this->radio_->transmit_packet(e);
+      // From every radio in turn, 150 ms apart, so the radiator hears one
+      // wherever it is (its join request then comes to whichever hears it).
+      this->send_(nullptr, e, 0, false);
+      uint32_t slot = 1;
+      for (size_t k = 1; k <= this->nodes_.size(); k++)
+        if (this->radio_usable_(k))
+          this->send_at_(k, e, now + 150 * slot++);
       this->beacon_n_ = this->beacon_n_ == 255 ? 1 : this->beacon_n_ + 1;
     }
   }
@@ -1275,7 +1451,29 @@ void ClevertouchHub::on_packet(const std::vector<uint8_t> &packet, float freq_of
            freq_offset / 1000.0f);
   if (!ok)
     return;
-  if (p[5] == 0xc6 && this->cal_applied_)
+  if (this->net_node_) {
+    this->node_forward_(p, rssi, lqi, freq_offset);
+    return;
+  }
+  if (this->net_master_) {
+    this->enqueue_rx_(p, 0, millis(), rssi, freq_offset);
+    return;
+  }
+  this->cur_rx_ms_ = millis();
+  this->cur_best_radio_ = 0;
+  this->process_packet_(p, true, freq_offset, rssi);
+}
+
+// Any radiator's reports (report_size_ok) and acknowledgements (16 bytes),
+// never a controller's frames (a pairing accept is also cmd 01, but 14 bytes;
+// so is the acknowledgement of a radiator without the 0a 47 tag, left out here).
+bool ClevertouchHub::radiator_frame_(const std::vector<uint8_t> &p) {
+  uint8_t cmd = p[10];
+  return p[5] == 0xc6 && ((cmd == 0xdf && report_size_ok(p.size())) || (cmd == 0x01 && p.size() == 16));
+}
+
+void ClevertouchHub::process_packet_(const std::vector<uint8_t> &p, bool local, float local_foff, float rssi) {
+  if (local && p[5] == 0xc6 && this->cal_applied_)
     this->last_rx_ms_ = millis();
 
   uint32_t from = get_u32(p, 1), to = get_u32(p, 6);
@@ -1288,18 +1486,22 @@ void ClevertouchHub::on_packet(const std::vector<uint8_t> &packet, float freq_of
   if (r != nullptr) {
     // Radiators are the frequency reference (hearing them, and being heard by
     // them); an E3 or another ESP sits at its own crystal's offset. Ours here,
-    // radiators not configured here below.
-    if (p[5] == 0xc6)
-      this->calibrate_(freq_offset);
+    // radiators not configured here below. Each radio calibrates from what it
+    // heard itself: a node's offset says nothing about this ESP's.
+    if (local && p[5] == 0xc6)
+      this->calibrate_(local_foff);
+    if (this->net_master_)
+      this->note_links_(r, this->cur_rssi_);
     this->handle_radiator_(r, to, p, rssi);
     return;
   }
   ClevertouchRadiator *dst = this->find_(to);
   if (dst != nullptr) {
-    // Another controller talking to one of our radiators (we never hear our own
-    // transmissions): an E3, or another ESP configured with the same radiator.
-    // It is in charge. Traffic to radiators we don't have is ignored, so
-    // several ESPs can each control their own set of radiators.
+    // Another controller talking to one of our radiators (a radio never hears
+    // its own transmissions, and a master drops what its nodes hear of them):
+    // an E3, or another ESP configured with the same radiator. It is in
+    // charge. Traffic to radiators we don't have is ignored, so several ESPs
+    // can each control their own set of radiators.
     this->controller_heard_(from, dst, "heard talking to");
     if (cmd == 0x45 && p.size() == 57 && p[34] == 0x94 && p[38] == 0xe1 && p[51] == 0xb2)
       this->handle_e3_answer_(dst, p);
@@ -1309,15 +1511,12 @@ void ClevertouchHub::on_packet(const std::vector<uint8_t> &packet, float freq_of
   // or an E3 talking to radiators we don't have) and its "d0" pairing beacon.
   if (from == this->own_id_() || from == ((this->own_id_() & 0x00ffffff) | 0xd0000000))
     return;
-  // Any radiator is a frequency reference: its reports (36 bytes, 39 with a
-  // timer) and acknowledgements (16), never a controller's frames (a pairing
-  // accept is also cmd 01, but 14 bytes): an E3 or another ESP sits at its own
-  // crystal's offset. Before its first pairing a fresh install has no radiator
-  // of its own, and uncalibrated its pairing beacon may be too far off to be
-  // heard.
-  bool radiator_frame = (cmd == 0xdf && (p.size() == 36 || p.size() == 39)) || (cmd == 0x01 && p.size() == 16);
-  if (p[5] == 0xc6 && radiator_frame)
-    this->calibrate_(freq_offset);
+  // Any radiator is a frequency reference, never a controller's frames: an E3
+  // or another ESP sits at its own crystal's offset. Before its first pairing a
+  // fresh install has no radiator of its own, and uncalibrated its pairing
+  // beacon may be too far off to be heard.
+  if (local && radiator_frame_(p))
+    this->calibrate_(local_foff);
   if (std::find(this->ignored_.begin(), this->ignored_.end(), from) != this->ignored_.end())
     return;
   this->note_unknown_(from, to, p);
@@ -1398,7 +1597,7 @@ void ClevertouchHub::handle_radiator_(ClevertouchRadiator *r, uint32_t to, const
   }
   // Read by fixed offsets: check the tag layout first (another radiator model
   // could send its tags in another order); never answer what isn't understood.
-  if (p.size() != 36 || p[15] != 0x4b || p[18] != 0x8a || p[22] != 0xe1 || p[27] != 0xda) {
+  if (!report_layout_ok(p)) {
     if (!r->bad_layout_logged_) {
       r->bad_layout_logged_ = true;
       ESP_LOGW(TAG, "%s: report not in the known layout, not answered: %s", r->label(), decode_tags(p).c_str());
@@ -1408,7 +1607,7 @@ void ClevertouchHub::handle_radiator_(ClevertouchRadiator *r, uint32_t to, const
   // The controller this radiator reports to: only from its reports, never from
   // a broadcast (an unpaired radiator announces itself to xxFFFFFF).
   if ((to & 0x00ffffff) != 0x00ffffff) {
-    r->ctrl_id_ = to;
+    r->set_ctrl_id_(to);
     if (this->config_controller_id_ == 0 && this->learned_controller_id_ == 0) {
       this->learned_controller_id_ = to;
       this->ctrl_pref_.save(&this->learned_controller_id_);
@@ -1418,8 +1617,20 @@ void ClevertouchHub::handle_radiator_(ClevertouchRadiator *r, uint32_t to, const
   }
 
   // Status report: df 20 3x 0y 40 | 4b room | 8a set mode | e1 00 limit delivered% asked% | da c1 c2 | 0a 47
+  // (some radiators leave out the 0a tag)
   r->last_df_ms_ = now;
   r->last_df_ = p;
+  // Its own open-window detection: frost protection by itself, whatever it is
+  // sent, until the detection ends (also by itself).
+  bool window = report_window_open(p);
+  if (window != r->window_open_) {
+    r->window_open_ = window;
+    ESP_LOGI(
+        TAG, "%s: %s", r->label(),
+        window ? "open window detected (frost protection until the radiator ends it)" : "open-window detection over");
+  }
+  if (r->window_sensor_ != nullptr && (!r->window_sensor_->has_state() || r->window_sensor_->state != window))
+    r->window_sensor_->publish_state(window);
   float room = f10_to_c(p[16] << 8 | p[17]);
   int set = p[19] << 8 | p[20];
   uint8_t byte = p[21];
@@ -1479,7 +1690,9 @@ void ClevertouchHub::handle_radiator_(ClevertouchRadiator *r, uint32_t to, const
   r->local_byte_ = byte;
   if (local && byte == 0x04 && !time_ok)
     r->local_seen_ = false;  // a timer can't start yet: with its next report
-  if (!r->store_.valid || (local && !again)) {
+  // A first report during an open-window detection doesn't show the mode it
+  // was in: wait for the next one.
+  if ((!r->store_.valid && !window) || (local && !again)) {
     if (local)
       ESP_LOGI(TAG, "%s: changed on the radiator itself", r->label());
     // A mode chosen at its buttons comes with the temperature it was last sent
@@ -1497,10 +1710,14 @@ void ClevertouchHub::handle_radiator_(ClevertouchRadiator *r, uint32_t to, const
   }
   r->new_pairing_ = false;
   // Auto's two levels are comfort's and reduced's on the radiator.
-  if (!local && set != SET_OFF && byte != 0x04)
+  if (!local && !window && set != SET_OFF && byte != 0x04)
     r->taken_set_[byte == 0x08 ? RAD_COMFORT : byte == 0x0b ? RAD_REDUCED : mode_of_byte(byte)] = set;
   r->publish_climate_();
 
+  // A timer that ran out since the last tick: the state after it, not a timer
+  // answered with "120 min" (what is sent when no time is left).
+  if (r->timer_end_ != 0)
+    this->refresh_(r, time_ok, minute);
   // The radiator rounds the setpoint by 1 (582 -> 581), so allow +-1.
   bool match = abs(set - r->cur_set_) <= 1 && byte == r->cur_byte_ &&
                (r->store_.limit == 0 || p[24] == r->store_.limit) && r->seq_want_ < 0;
@@ -1516,10 +1733,19 @@ void ClevertouchHub::handle_radiator_(ClevertouchRadiator *r, uint32_t to, const
   if (match && r->pend_ms_ != 0) {
     ESP_LOGI(TAG, "%s: change confirmed (%.1f s)", r->label(), std::max(0, (int) (now - r->pend_ms_)) / 1000.0f);
     r->pend_ms_ = 0;
+  } else if (window && r->pend_ms_ != 0 && r->acked_ && recent && (int32_t) (r->last_tx_ms_ - r->pend_ms_) >= 0) {
+    // During the open-window detection its reports keep saying frost
+    // protection: an acknowledged answer carrying the change is as far as it
+    // gets (no 90 s of polling). It is in every answer, so the radiator takes it
+    // when the detection ends.
+    ESP_LOGI(TAG, "%s: change acknowledged; the radiator takes it when its open-window detection ends", r->label());
+    r->pend_ms_ = 0;
   }
   // Like the E3: answer every report, except the confirmation that follows our
-  // own answer within ~0.6 s and already shows the desired state.
-  if (recent && match && !local && r->acked_)
+  // own acknowledged answer within ~0.6 s and already shows the desired state;
+  // during an open-window detection that confirmation never does, and answering
+  // it again would only start another cycle.
+  if (recent && (match || window) && !local && r->acked_)
     return;
   this->answer_(r, p, t);
 }
@@ -1564,15 +1790,26 @@ void ClevertouchHub::answer_(ClevertouchRadiator *r, const std::vector<uint8_t> 
   r->acked_ = false;
   r->last_45_ = e;
   r->last_tx_ms_ = millis();
-  if (this->reply_delay_ms_ == 0) {
-    this->send_(e);
+  // reply_delay after the report was heard (a master handles a packet 50 ms
+  // after that, once the other radios' copies are in).
+  uint32_t at = this->cur_rx_ms_ + this->reply_delay_ms_;
+  int radio = this->radio_for_(r);
+  if (radio > 0) {
+    // Via a node, at that moment in its own clock: the network delay doesn't
+    // shift it (as long as the message gets there in time).
+    this->send_at_(radio, e, at);
+    return;
+  }
+  int32_t wait = (int32_t) (at - millis());
+  if (wait <= 0) {
+    this->send_(r, e, 0);
     return;
   }
   // Dropped if another controller answers first (controller_heard_).
   r->answer_queued_ = true;
-  this->set_timeout(TIMEOUT_SLOT + this->index_(r), this->reply_delay_ms_, [this, r]() {
+  this->set_timeout(TIMEOUT_SLOT + this->index_(r), wait, [this, r]() {
     r->answer_queued_ = false;
-    this->send_(r->last_45_);
+    this->send_(r, r->last_45_, 0);
   });
 }
 
@@ -1590,24 +1827,61 @@ void ClevertouchHub::send_poll_(ClevertouchRadiator *r, uint32_t delay_ms) {
 // radiator came first.
 void ClevertouchHub::send_after_(ClevertouchRadiator *r, const std::vector<uint8_t> &frame, uint32_t delay_ms) {
   if (delay_ms == 0) {
-    this->send_(frame);
+    this->send_(r, frame);
     return;
   }
   this->set_timeout(TIMEOUT_SLOT + POLL_SLOT + this->index_(r), delay_ms, [this, r, frame]() {
     if (!this->e3_active() && (r->last_df_ms_ == 0 || millis() - r->last_df_ms_ >= 1000))
-      this->send_(frame);
+      this->send_(r, frame);
   });
 }
 
-void ClevertouchHub::send_(const std::vector<uint8_t> &frame) {
+void ClevertouchHub::send_(ClevertouchRadiator *r, const std::vector<uint8_t> &frame, int radio, bool log) {
   if (this->control_switch_ == nullptr || !this->control_switch_->state)
     return;
+  if (radio < 0)
+    radio = r != nullptr ? this->radio_for_(r) : 0;
+  if (radio > 0) {
+    this->send_at_(radio, frame, 0);
+    return;
+  }
+  if (this->net_master_)
+    this->remember_sent_(frame);
   auto err = this->radio_->transmit_packet(frame);
   if (err != cc1101::CC1101Error::NONE) {
     ESP_LOGW(TAG, "transmit failed (error %d)", (int) err);
-  } else {
+  } else if (log) {
     ESP_LOGD(TAG, "sent %s", format_hex_pretty(frame).c_str());
   }
+}
+
+void ClevertouchHub::send_at_(int radio, const std::vector<uint8_t> &frame, uint32_t at_ms) {
+  if (this->control_switch_ == nullptr || !this->control_switch_->state)
+    return;
+  if (radio <= 0 || (size_t) radio > this->nodes_.size())
+    return;
+  NodeInfo &n = this->nodes_[radio - 1];
+  if (n.boot == 0 || !n.sync.valid())
+    return;  // not confirmed yet: no clock offset to time it with
+  // In the node's clock; 0 there means "now".
+  uint32_t node_at = 0;
+  if (at_ms != 0) {
+    node_at = at_ms + (uint32_t) n.sync.offset();
+    if (node_at == 0)
+      node_at = 1;
+  }
+  // tx: the node's boot, its nonce (echoed), when, the frame.
+  std::vector<uint8_t> body;
+  put_u32(body, n.boot);
+  put_u32(body, n.nonce);
+  put_u32(body, node_at);
+  body.push_back((uint8_t) frame.size());
+  body.insert(body.end(), frame.begin(), frame.end());
+  this->remember_sent_(frame);
+  this->net_send_(n.ip, n.port, NET_TX, body);
+  ESP_LOGD(TAG, "sent via %s%s %s", n.name.c_str(),
+           at_ms != 0 ? str_sprintf(" (in %d ms)", (int) (at_ms - millis())).c_str() : "",
+           format_hex_pretty(frame).c_str());
 }
 
 uint32_t ClevertouchHub::index_(ClevertouchRadiator *r) const {
@@ -1677,7 +1951,7 @@ void ClevertouchHub::handle_e3_answer_(ClevertouchRadiator *r, const std::vector
   // Shadow check: the answer this firmware would send, against the E3's.
   // Setpoint/mode (94), timer (5b) and clock (b2) are the E3's own decisions.
   const auto &df = r->last_df_;
-  if (df.size() != 36)
+  if (!report_layout_ok(df))
     return;
   std::vector<uint8_t> e = {0x38};
   put_u32(e, get_u32(p, 1));
@@ -1741,7 +2015,7 @@ void ClevertouchHub::note_unknown_(uint32_t from, uint32_t to, const std::vector
     seen |= h.cmds[i] == cmd;
   if (!seen && h.n_cmds < 4)
     h.cmds[h.n_cmds++] = cmd;
-  bool radiator_report = cmd == 0xdf && (p.size() == 36 || p.size() == 39);
+  bool radiator_report = cmd == 0xdf && report_size_ok(p.size());
   if (radiator_report) {
     h.has_df = true;
     h.set = p[19] << 8 | p[20];
@@ -1845,9 +2119,29 @@ void ClevertouchHub::handle_join_(uint32_t radio_id) {
   put_u32(e, radio_id);
   e.insert(e.end(), {0x01, 0x00});
   append_crc(e);
-  this->set_timeout(TIMEOUT_SLOT + ACCEPT_SLOT, ACCEPT_DELAY_MS, [this, e]() { this->send_(e); });
+  // ACCEPT_DELAY_MS after the join request was heard, from the usable radio
+  // that heard it best (a node only with a clock offset to time it with).
+  uint32_t at = this->cur_rx_ms_ + ACCEPT_DELAY_MS;
+  int radio = 0;
+  if (this->net_master_) {
+    float best = NAN;
+    for (size_t k = 0; k < MAX_RADIOS && k <= this->nodes_.size(); k++)
+      if (!std::isnan(this->cur_rssi_[k]) && this->radio_usable_(k) &&
+          (std::isnan(best) || this->cur_rssi_[k] > best)) {
+        best = this->cur_rssi_[k];
+        radio = (int) k;
+      }
+  }
+  if (radio > 0) {
+    this->send_at_(radio, e, at);
+  } else {
+    int32_t wait = std::max<int32_t>(0, (int32_t) (at - millis()));
+    this->set_timeout(TIMEOUT_SLOT + ACCEPT_SLOT, wait, [this, e]() { this->send_(nullptr, e, 0); });
+  }
   r->store_.radio_id = radio_id;
-  r->ctrl_id_ = ctrl;
+  if (this->net_master_)
+    this->note_links_(r, this->cur_rssi_);
+  r->set_ctrl_id_(ctrl);
   r->new_pairing_ = true;
   r->join_ms_ = std::max<uint32_t>(1, millis());
   r->save_();
@@ -1899,6 +2193,46 @@ void ClevertouchHub::recalibrate() {
   this->retune_(this->base_hz_);
 }
 
+void ClevertouchHub::on_poll_interval(float seconds) {
+  // 0 = off, else 60-240 s (a radiator reports by itself every 150-240 s).
+  long s = lroundf(seconds);
+  s = s <= 0 ? 0 : std::max(60L, std::min(240L, s));
+  this->poll_interval_s_ = (uint32_t) s;
+  PollStore ps{(uint16_t) s, (uint16_t) this->poll_interval_yaml_s_};
+  this->poll_pref_.save(&ps);
+  if (this->poll_interval_number_ != nullptr)
+    this->poll_interval_number_->publish_state(s);
+  if (s == 0)
+    ESP_LOGI(TAG, "poll interval off");
+  else
+    ESP_LOGI(TAG, "poll interval %ld s: a radiator not heard for that long is polled", s);
+}
+
+void ClevertouchHub::poll_all() {
+  // Like the boot poll: a poll only makes the radiator report, so it is sent
+  // while listening after boot too, but never while an E3 is heard.
+  const char *why = nullptr;
+  if (this->control_switch_ == nullptr || !this->control_switch_->state)
+    why = "turn \"Control radiators\" on first";
+  else if (this->e3_active())
+    why = "another controller (the E3) is active";
+  else if (!this->cal_applied_)
+    why = "the frequency correction comes in 30 s after boot";
+  if (why == nullptr) {
+    uint32_t n = 0;
+    for (auto *r : this->radiators_)
+      if (r->radio_id() != 0)
+        this->send_poll_(r, POLL_SPACING_MS * n++);
+    if (n > 0) {
+      ESP_LOGI(TAG, "polling %u radiators", (unsigned) n);
+      return;
+    }
+    why = "no radiator has a radio ID";
+  }
+  ESP_LOGW(TAG, "poll not sent: %s", why);
+  this->set_notice_(std::string("poll not sent: ") + why);
+}
+
 void ClevertouchHub::retune_(float hz) {
   // Once calibrated, the E3's 102 kHz filter (residual offsets are under
   // 10 kHz); before that 203 kHz, which heard a radiator 116 kHz off at a
@@ -1911,6 +2245,642 @@ void ClevertouchHub::retune_(float hz) {
   this->cal_n_ = 0;
   if (this->freq_sensor_ != nullptr)
     this->freq_sensor_->publish_state(this->cal_.corr / 1000);
+}
+
+// ---------------------------------------------------------------------------
+// Several ESPs: a master and radio nodes.
+//
+// A node knows nothing about radiators: it forwards every packet it hears
+// (with its own time of hearing and the signal) and transmits what the master
+// sends, at a time in its own clock or at once. The master does everything
+// else: it merges the radios' copies of a packet, keeps each radio's signal per
+// radiator, and transmits to each radiator via the radio that hears it best.
+// Its pings give the round trip and each node's clock offset; no clock is ever
+// set.
+
+// A message counts once: a higher seq from the same boot, or (where allowed)
+// the first from a new boot.
+static bool fresh_message(uint32_t &boot, uint32_t &last_seq, const NetHeader &h, bool new_boot_ok) {
+  if (h.boot == boot) {
+    if (h.seq <= last_seq)
+      return false;
+    last_seq = h.seq;
+    return true;
+  }
+  if (!new_boot_ok)
+    return false;
+  boot = h.boot;
+  last_seq = h.seq;
+  return true;
+}
+
+static void put_name(std::vector<uint8_t> &body) {
+  std::string name = App.get_name().c_str();
+  if (name.size() > 63)
+    name.resize(63);
+  body.push_back((uint8_t) name.size());
+  body.insert(body.end(), name.begin(), name.end());
+}
+
+void ClevertouchHub::loop() {
+  if (!this->net_master_ && !this->net_node_)
+    return;
+  this->net_loop_();
+  if (this->net_master_)
+    this->process_rx_queue_();
+  else
+    this->node_tx_queue_();
+}
+
+void ClevertouchHub::net_loop_() {
+  uint32_t now = millis();
+  if (!this->sock_.is_open()) {
+#ifdef USE_NETWORK
+    if (!network::is_connected())
+      return;
+#else
+    return;
+#endif
+    if (this->sock_try_ms_ != 0 && now - this->sock_try_ms_ < 5000)
+      return;
+    this->sock_try_ms_ = std::max<uint32_t>(1, now);
+    if (!this->sock_.open(this->net_port_)) {
+      ESP_LOGW(TAG, "network: UDP port %u can't be opened", (unsigned) this->net_port_);
+      return;
+    }
+    ESP_LOGI(TAG, "network: UDP port %u open", (unsigned) this->net_port_);
+    if (this->net_master_)
+      this->net_broadcast_(NET_DISCOVER, {});
+    else
+      this->hello_ms_ = 0;  // hello at the next tick
+  }
+  uint8_t buf[320];
+  for (int i = 0; i < 16; i++) {
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    int n = this->sock_.receive(buf, sizeof(buf), ip, port);
+    if (n == 0)
+      break;
+    if (n < 0) {
+      ESP_LOGW(TAG, "network: receive failed; opening the port again");
+      this->sock_.close();
+      break;
+    }
+    NetHeader h{};
+    std::vector<uint8_t> body;
+    if (!net_open(buf, n, this->net_key_, h, body)) {
+      if (this->badkey_log_ms_ == 0 || now - this->badkey_log_ms_ >= 60000) {
+        this->badkey_log_ms_ = std::max<uint32_t>(1, now);
+        ESP_LOGW(TAG, "network: a message from %s not signed with this ESP's key, ignored (a different key there?)",
+                 ip_text(ip).c_str());
+      }
+      continue;
+    }
+    if (this->net_master_)
+      this->master_message_(h, body, ip, port);
+    else
+      this->node_message_(h, body, ip, port);
+  }
+}
+
+void ClevertouchHub::net_send_(uint32_t ip, uint16_t port, uint8_t type, const std::vector<uint8_t> &body) {
+  if (!this->sock_.is_open() || ip == 0)
+    return;
+  NetHeader h{type, this->self_id_, this->boot_id_, ++this->tx_seq_};
+  this->sock_.send_to(ip, port, net_seal(h, body, this->net_key_));
+}
+
+void ClevertouchHub::net_broadcast_(uint8_t type, const std::vector<uint8_t> &body) {
+  if (!this->sock_.is_open())
+    return;
+  NetHeader h{type, this->self_id_, this->boot_id_, ++this->tx_seq_};
+  this->sock_.send_broadcast(this->net_port_, net_seal(h, body, this->net_key_));
+}
+
+uint32_t ClevertouchHub::node_index_(uint32_t id) {
+  for (size_t i = 0; i < this->nodes_.size(); i++)
+    if (this->nodes_[i].id == id)
+      return i + 1;
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Master side
+
+void ClevertouchHub::master_message_(const NetHeader &h, const std::vector<uint8_t> &b, uint32_t ip, uint16_t port) {
+  if (h.sender == 0)
+    return;  // a master's message (also our own broadcast)
+  uint32_t now = millis();
+  if (h.type == NET_HELLO || h.type == NET_PONG) {
+    // hello: nonce, name. pong: master boot, t0 (ours, echoed), t1, frequency
+    // correction, flags (1 calibrated, 2 transmits), nonce, name.
+    bool pong = h.type == NET_PONG;
+    if (pong ? (b.size() < 19 || get_u32(b, 0) != this->boot_id_) : b.size() < 4)
+      return;  // also a pong to an earlier boot's ping
+    uint32_t nonce = get_u32(b, pong ? 15 : 0);
+    size_t name_at = pong ? 19 : 4;
+    uint32_t t0 = pong ? get_u32(b, 4) : 0;
+    bool recent = pong && t0 != 0 && now - t0 < 5000;  // a pong to our own ping of a few seconds ago
+    uint32_t k = this->node_index_(h.sender);
+    if (k == 0) {
+      if (this->nodes_.size() >= MAX_RADIOS - 1) {
+        ESP_LOGW(TAG, "node at %s ignored: at most %u nodes", ip_text(ip).c_str(), (unsigned) (MAX_RADIOS - 1));
+        return;
+      }
+      NodeInfo fresh{};
+      fresh.id = h.sender;
+      this->nodes_.push_back(fresh);
+      k = this->nodes_.size();
+    }
+    NodeInfo &n = this->nodes_[k - 1];
+    uint32_t old_boot = n.boot;
+    if (n.boot == 0 || h.boot != n.boot) {
+      // A first contact or a new boot counts only through a pong to the ping
+      // we send it now (with its nonce): a replayed older message can't move us
+      // to an earlier boot.
+      if (!(recent && h.boot == n.pending_boot && t0 == n.pending_t0)) {
+        n.pending_boot = h.boot;
+        n.pending_t0 = std::max<uint32_t>(1, now);
+        this->send_ping_(ip, port, h.boot, nonce, n.pending_t0, 0xffff);
+        return;
+      }
+      n.boot = h.boot;
+      n.last_seq = h.seq;
+      n.pending_t0 = 0;
+      n.sync.reset();  // a new boot: its clock starts again
+    } else if (!fresh_message(n.boot, n.last_seq, h, false) || (pong && !recent)) {
+      return;
+    }
+    n.ip = ip;
+    n.port = port;
+    n.nonce = nonce;
+    if (b.size() > name_at && name_at + 1 + b[name_at] <= b.size())
+      n.name.assign(b.begin() + name_at + 1, b.begin() + name_at + 1 + b[name_at]);
+    if (n.name.empty())
+      n.name = ip_text(ip);
+    if (n.boot != old_boot)
+      ESP_LOGI(TAG, "node %s (%s) %s", n.name.c_str(), ip_text(ip).c_str(), old_boot == 0 ? "joined" : "restarted");
+    if (pong) {
+      n.sync.sample(t0, get_u32(b, 8), now);
+      n.last_pong_ms = std::max<uint32_t>(1, now);
+      n.corr_khz = (int16_t) (b[12] << 8 | b[13]) / 10.0f;
+      n.calibrated = b[14] & 0x01;
+      n.tx_ready = b[14] & 0x02;
+    } else {
+      // It lost us: ping at once, the pong makes its radio usable again.
+      this->send_ping_(n.ip, n.port, n.boot, n.nonce, std::max<uint32_t>(1, now), 0xffff);
+    }
+    return;
+  }
+  if (h.type == NET_RX) {
+    uint32_t k = this->node_index_(h.sender);
+    if (k == 0)
+      return;  // it says hello first
+    NodeInfo &n = this->nodes_[k - 1];
+    if (!fresh_message(n.boot, n.last_seq, h, false) || b.size() < 9 + 13 || b[8] != b.size() - 9)
+      return;
+    std::vector<uint8_t> p(b.begin() + 9, b.end());
+    if (p[0] != p.size() - 1 || crc16(p, 1, p.size() - 2) != (p[p.size() - 2] | p[p.size() - 1] << 8))
+      return;
+    float rssi = (int8_t) b[4];
+    uint32_t heard = now;
+    if (n.sync.valid()) {
+      heard = get_u32(b, 0) - (uint32_t) n.sync.offset();
+      int32_t age = (int32_t) (now - heard);
+      if (age < 0) {
+        heard = now;  // the offset is a few ms off
+      } else if (age > 2000) {
+        // Held up on the way (a Wi-Fi stall): too late to answer, and it could
+        // be one of our own frames the echo filter no longer remembers.
+        ESP_LOGD(TAG, "a copy from %s %d ms old, dropped", n.name.c_str(), (int) age);
+        return;
+      }
+    }
+    n.forwarded++;
+    if (this->own_echo_(p)) {
+      // What this ESP (or another node) just sent, heard by this node: not worth a log line.
+      ESP_LOGV(TAG, "own transmission heard by %s", n.name.c_str());
+      return;
+    }
+    ESP_LOGD(TAG, "rx  via %s %s  rssi %.0f  %u ms ago", n.name.c_str(), format_hex_pretty(p).c_str(), rssi,
+             (unsigned) (now - heard));
+    this->enqueue_rx_(p, (int) k, heard, rssi, NAN);
+  }
+}
+
+void ClevertouchHub::master_tick_() {
+  uint32_t now = millis();
+  this->net_tick_n_++;
+  for (auto &n : this->nodes_) {
+    if (n.last_pong_ms != 0 && now - n.last_pong_ms >= NODE_ALIVE_MS) {
+      n.last_pong_ms = 0;  // latched: millis() wraps
+      ESP_LOGW(TAG, "node %s not answering; its radio isn't used", n.name.c_str());
+    }
+  }
+  if (!this->sock_.is_open())
+    return;
+  if (this->net_tick_n_ % 60 == 0)
+    this->net_broadcast_(NET_DISCOVER, {});  // nodes that lost us (or we them) say hello
+  if (this->net_tick_n_ % 5 == 0) {
+    for (auto &n : this->nodes_)
+      if (n.boot != 0)
+        this->send_ping_(n.ip, n.port, n.boot, n.nonce, std::max<uint32_t>(1, millis()),
+                         (uint16_t) std::min<uint32_t>(0xffff, n.sync.last_rtt()));
+    this->publish_nodes_();
+  }
+}
+
+// ping: the node's boot, its nonce (echoed), master time, last round trip.
+void ClevertouchHub::send_ping_(uint32_t ip, uint16_t port, uint32_t node_boot, uint32_t nonce, uint32_t t0,
+                                uint16_t rtt) {
+  std::vector<uint8_t> body;
+  put_u32(body, node_boot);
+  put_u32(body, nonce);
+  put_u32(body, t0);
+  body.push_back(rtt >> 8);
+  body.push_back(rtt);
+  this->net_send_(ip, port, NET_PING, body);
+}
+
+void ClevertouchHub::enqueue_rx_(const std::vector<uint8_t> &p, int radio, uint32_t heard, float rssi, float foff) {
+  if (this->own_echo_(p)) {
+    ESP_LOGV(TAG, "own transmission heard by %s", this->radio_name_(radio).c_str());
+    return;
+  }
+  for (auto &e : this->rxq_) {
+    if (e.p != p || (uint32_t) abs((int32_t) (heard - e.heard)) >= RX_SAME_MS)
+      continue;
+    if (std::isnan(e.rssi[radio]) || rssi > e.rssi[radio])
+      e.rssi[radio] = rssi;
+    if (radio == 0 && !e.has_local) {
+      e.has_local = true;
+      e.local_foff = foff;
+    }
+    if (!e.done) {
+      if ((int32_t) (heard - e.heard) < 0)
+        e.heard = heard;  // this radio heard it first
+      return;
+    }
+    // A copy that came after the packet was handled: its signal still counts,
+    // and this ESP's own copy still calibrates.
+    ClevertouchRadiator *r = this->find_(get_u32(p, 1));
+    if (r != nullptr) {
+      float one[MAX_RADIOS];
+      std::fill(one, one + MAX_RADIOS, NAN);
+      one[radio] = rssi;
+      this->note_links_(r, one);
+    }
+    if (radio == 0 && (r != nullptr ? p[5] == 0xc6 : radiator_frame_(p)))
+      this->calibrate_(foff);
+    return;
+  }
+  RxCopy c;
+  c.p = p;
+  c.heard = heard;
+  std::fill(c.rssi, c.rssi + MAX_RADIOS, NAN);
+  c.rssi[radio] = rssi;
+  c.has_local = radio == 0;
+  c.local_foff = foff;
+  c.done = false;
+  c.done_ms = 0;
+  this->rxq_.push_back(c);
+}
+
+void ClevertouchHub::process_rx_queue_() {
+  uint32_t now = millis();
+  while (true) {
+    int next = -1;
+    for (size_t i = 0; i < this->rxq_.size(); i++) {
+      const auto &e = this->rxq_[i];
+      if (e.done || (int32_t) (now - e.heard) < (int32_t) RX_HOLD_MS)
+        continue;
+      if (next < 0 || (int32_t) (e.heard - this->rxq_[next].heard) < 0)
+        next = (int) i;
+    }
+    if (next < 0)
+      break;
+    RxCopy &e = this->rxq_[next];
+    e.done = true;
+    e.done_ms = std::max<uint32_t>(1, now);
+    this->cur_rx_ms_ = e.heard;
+    float best = NAN;
+    this->cur_best_radio_ = 0;
+    for (size_t k = 0; k < MAX_RADIOS; k++) {
+      this->cur_rssi_[k] = e.rssi[k];
+      if (!std::isnan(e.rssi[k]) && (std::isnan(best) || e.rssi[k] > best)) {
+        best = e.rssi[k];
+        this->cur_best_radio_ = (int) k;
+      }
+    }
+    std::vector<uint8_t> p = e.p;  // handling it may add to the queue
+    bool local = e.has_local;
+    float foff = e.local_foff;
+    this->process_packet_(p, local, foff, best);
+  }
+  this->rxq_.erase(
+      std::remove_if(this->rxq_.begin(), this->rxq_.end(),
+                     // Handled ones kept 2.5 s: node copies are taken up to 2 s old.
+                     [now](const RxCopy &e) { return e.done ? now - e.done_ms > 2500 : now - e.heard > 5000; }),
+      this->rxq_.end());
+}
+
+void ClevertouchHub::remember_sent_(const std::vector<uint8_t> &frame) {
+  uint32_t now = millis();
+  this->sent_.erase(std::remove_if(this->sent_.begin(), this->sent_.end(),
+                                   [now](const SentFrame &s) { return now - s.ms > ECHO_MS; }),
+                    this->sent_.end());
+  if (this->sent_.size() >= 32)
+    this->sent_.erase(this->sent_.begin());
+  this->sent_.push_back({frame, now});
+}
+
+bool ClevertouchHub::own_echo_(const std::vector<uint8_t> &p) {
+  uint32_t now = millis();
+  for (const auto &s : this->sent_)
+    if (now - s.ms < ECHO_MS && s.f.size() + 1 == p.size() && std::equal(s.f.begin(), s.f.end(), p.begin() + 1))
+      return true;
+  return false;
+}
+
+void ClevertouchHub::note_links_(ClevertouchRadiator *r, const float *rssi) {
+  uint32_t now = std::max<uint32_t>(1, millis());
+  size_t n = std::min(MAX_RADIOS, 1 + this->nodes_.size());
+  for (size_t k = 0; k < n; k++) {
+    if (std::isnan(rssi[k]))
+      continue;
+    r->link_rssi_[k] = r->link_ms_[k] == 0 ? rssi[k] : 0.7f * r->link_rssi_[k] + 0.3f * rssi[k];
+    r->link_ms_[k] = now;
+  }
+  if (!std::isnan(rssi[0]))
+    r->heard_here_ = true;
+  this->radio_for_(r);  // the choice (and a log line when it changes)
+  this->publish_path_(r);
+}
+
+bool ClevertouchHub::radio_usable_(int radio) const {
+  if (radio == 0)
+    return !this->radio_->is_failed();
+  if (radio < 0 || (size_t) radio > this->nodes_.size())
+    return false;
+  const NodeInfo &n = this->nodes_[radio - 1];
+  return n.tx_ready && n.sync.valid() && n.last_pong_ms != 0 && millis() - n.last_pong_ms < NODE_ALIVE_MS;
+}
+
+int ClevertouchHub::radio_for_(ClevertouchRadiator *r) {
+  if (!this->net_master_ || r == nullptr)
+    return 0;
+  uint32_t now = millis();
+  size_t n = std::min(MAX_RADIOS, 1 + this->nodes_.size());
+  bool ok[MAX_RADIOS] = {false};
+  for (size_t k = 0; k < n; k++) {
+    if (r->link_ms_[k] != 0 && now - r->link_ms_[k] >= LINK_FRESH_MS)
+      r->link_ms_[k] = 0;  // latched: millis() wraps
+    ok[k] = r->link_ms_[k] != 0 && this->radio_usable_(k);
+  }
+  int k = pick_radio(r->tx_radio_, r->link_rssi_, ok, n, LINK_HYSTERESIS_DB);
+  if (k >= 0) {
+    if (k != r->tx_radio_) {
+      ESP_LOGI(TAG, "%s: transmitting via %s (%.0f dBm)", r->label(), this->radio_name_(k).c_str(), r->link_rssi_[k]);
+      r->tx_radio_ = (int8_t) k;
+    }
+    return k;
+  }
+  // Not heard by a usable radio (since boot, or for 30 min): each usable one in turn.
+  std::vector<int> usable;
+  for (size_t i = 0; i < n; i++)
+    if (this->radio_usable_(i))
+      usable.push_back((int) i);
+  if (usable.empty())
+    return 0;
+  return usable[r->blind_n_++ % usable.size()];
+}
+
+std::string ClevertouchHub::radio_name_(int radio) const {
+  if (radio == 0)
+    return "this ESP";
+  if (radio > 0 && (size_t) radio <= this->nodes_.size())
+    return this->nodes_[radio - 1].name;
+  return "?";
+}
+
+void ClevertouchHub::publish_path_(ClevertouchRadiator *r) {
+  if (r->path_sensor_ == nullptr)
+    return;
+  int tx = r->tx_radio_;
+  std::string s = tx >= 0 && r->link_ms_[tx] != 0
+                      ? str_sprintf("%s %.0f dBm", this->radio_name_(tx).c_str(), r->link_rssi_[tx])
+                      : std::string("not heard yet");
+  std::string also;
+  size_t n = std::min(MAX_RADIOS, 1 + this->nodes_.size());
+  for (size_t k = 0; k < n; k++) {
+    if ((int) k == tx || r->link_ms_[k] == 0)
+      continue;
+    also += str_sprintf("%s%s %.0f", also.empty() ? "" : ", ", this->radio_name_(k).c_str(), r->link_rssi_[k]);
+  }
+  if (!also.empty())
+    s += " (also " + also + ")";
+  if (s.size() > 255)
+    s.resize(255);
+  if (!r->path_sensor_->has_state() || r->path_sensor_->state != s)
+    r->path_sensor_->publish_state(s);
+}
+
+void ClevertouchHub::publish_nodes_() {
+  if (this->nodes_sensor_ == nullptr)
+    return;
+  std::string s;
+  for (size_t k = 1; k <= this->nodes_.size(); k++) {
+    const NodeInfo &n = this->nodes_[k - 1];
+    if (n.boot == 0)
+      continue;  // not confirmed yet (no pong to our challenge)
+    std::string item = n.name + ": ";
+    if (this->radio_usable_(k))
+      item += str_sprintf("%u ms", (unsigned) n.sync.best_rtt());
+    else
+      item += n.last_pong_ms != 0 && !n.tx_ready ? "starting" : "not answering";
+    if (this->radio_usable_(k) && !n.calibrated)
+      item += " (not calibrated yet)";
+    if (s.size() + item.size() + 2 > 255)
+      break;
+    s += (s.empty() ? "" : ", ") + item;
+  }
+  if (s.empty())
+    s = "none yet";
+  if (!this->nodes_sensor_->has_state() || this->nodes_sensor_->state != s)
+    this->nodes_sensor_->publish_state(s);
+}
+
+// ---------------------------------------------------------------------------
+// Node side
+
+void ClevertouchHub::node_message_(const NetHeader &h, const std::vector<uint8_t> &b, uint32_t ip, uint16_t port) {
+  if (h.sender != 0)
+    return;  // only the master talks to nodes (this is another node's hello)
+  if (this->master_ip_cfg_ != 0 && ip != this->master_ip_cfg_)
+    return;
+  uint32_t now = millis();
+  switch (h.type) {
+    case NET_DISCOVER:
+      this->node_send_hello_(ip, port);
+      return;
+    case NET_PING: {
+      // The node's boot and one of its recent nonces, echoed: made for this
+      // boot in the last minute or so, so a new master boot in it is real (an
+      // older message replayed can't take us back to an earlier one).
+      if (b.size() < 14 || get_u32(b, 0) != this->boot_id_ || !this->nonce_ok_(get_u32(b, 4)))
+        return;
+      if (h.boot == this->master_boot_ && h.seq <= this->master_seq_)
+        return;
+      this->master_boot_ = h.boot;
+      this->master_seq_ = h.seq;
+      if (this->master_seen_ms_ == 0)
+        ESP_LOGI(TAG, "node: master %s found", ip_text(ip).c_str());
+      this->master_ip_ = ip;
+      this->master_port_ = port;
+      this->master_seen_ms_ = std::max<uint32_t>(1, now);
+      std::vector<uint8_t> body;
+      put_u32(body, h.boot);
+      body.insert(body.end(), b.begin() + 8, b.begin() + 12);  // its time, echoed
+      put_u32(body, millis());
+      int16_t corr = (int16_t) lroundf(this->cal_.corr / 100.0f);
+      body.push_back((uint8_t) (corr >> 8));
+      body.push_back((uint8_t) corr);
+      body.push_back((this->cal_.ready ? 0x01 : 0x00) | (this->cal_applied_ ? 0x02 : 0x00));
+      put_u32(body, this->nonces_[0]);
+      put_name(body);
+      this->net_send_(ip, port, NET_PONG, body);
+      return;
+    }
+    case NET_TX: {
+      if (b.size() < 13 || get_u32(b, 0) != this->boot_id_ || !this->nonce_ok_(get_u32(b, 4)))
+        return;
+      if (h.boot != this->master_boot_ || h.seq <= this->master_seq_)
+        return;
+      this->master_seq_ = h.seq;
+      uint8_t len = b[12];
+      if (b.size() != 13u + len || len < 10)
+        return;
+      if (!this->cal_applied_) {
+        ESP_LOGW(TAG, "node: not transmitting before the frequency correction (30 s after boot)");
+        return;
+      }
+      uint32_t at = get_u32(b, 8);
+      if (at != 0 && (int32_t) (at - now) > 10000) {
+        ESP_LOGW(TAG, "node: a frame to send %d s from now dropped (the master's estimate of this clock is off)",
+                 (int) ((int32_t) (at - now) / 1000));
+        return;
+      }
+      if (this->node_txq_.size() >= 16)
+        this->node_txq_.erase(this->node_txq_.begin());
+      this->node_txq_.push_back({at == 0 ? now : at, std::vector<uint8_t>(b.begin() + 13, b.end())});
+      this->node_tx_queue_();  // one due now goes at once
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+bool ClevertouchHub::nonce_ok_(uint32_t n) const {
+  return n != 0 && (n == this->nonces_[0] || n == this->nonces_[1] || n == this->nonces_[2]);
+}
+
+// hello: this node's current nonce, its name.
+void ClevertouchHub::node_send_hello_(uint32_t ip, uint16_t port) {
+  std::vector<uint8_t> body;
+  put_u32(body, this->nonces_[0]);
+  put_name(body);
+  if (ip == 0) {
+    this->net_broadcast_(NET_HELLO, body);
+  } else {
+    this->net_send_(ip, port, NET_HELLO, body);
+  }
+}
+
+void ClevertouchHub::node_forward_(const std::vector<uint8_t> &p, float rssi, uint8_t lqi, float foff) {
+  if (radiator_frame_(p))
+    this->calibrate_(foff);  // each radio calibrates itself
+  if (this->master_seen_ms_ == 0 || !this->sock_.is_open())
+    return;
+  std::vector<uint8_t> body;
+  put_u32(body, millis());  // when it was heard, in this node's clock
+  body.push_back((uint8_t) (int8_t) std::max(-128L, std::min(127L, lroundf(rssi))));
+  body.push_back(lqi);
+  int16_t f = (int16_t) std::max(-32768L, std::min(32767L, lroundf(foff / 100.0f)));
+  body.push_back((uint8_t) (f >> 8));
+  body.push_back((uint8_t) f);
+  body.push_back((uint8_t) p.size());
+  body.insert(body.end(), p.begin(), p.end());
+  this->net_send_(this->master_ip_, this->master_port_, NET_RX, body);
+  this->forwarded_++;
+}
+
+void ClevertouchHub::node_tx_queue_() {
+  uint32_t now = millis();
+  for (auto it = this->node_txq_.begin(); it != this->node_txq_.end();) {
+    int32_t late = (int32_t) (now - it->due);
+    if (late < 0) {
+      ++it;
+      continue;
+    }
+    if (late > (int32_t) NODE_TX_STALE_MS) {
+      ESP_LOGW(TAG, "node: frame came %d ms too late, dropped", (int) late);
+    } else {
+      auto err = this->radio_->transmit_packet(it->frame);
+      if (err != cc1101::CC1101Error::NONE) {
+        ESP_LOGW(TAG, "node: transmit failed (error %d)", (int) err);
+      } else {
+        ESP_LOGD(TAG, "sent for the master%s %s", late > 20 ? str_sprintf(" (%d ms late)", (int) late).c_str() : "",
+                 format_hex_pretty(it->frame).c_str());
+      }
+    }
+    it = this->node_txq_.erase(it);
+  }
+}
+
+void ClevertouchHub::node_tick_() {
+  uint32_t now = millis();
+  // A new nonce every 30 s; the last three stay valid (the master echoes the
+  // latest one it got, from a pong every 5 s).
+  if (now - this->nonce_ms_ >= 30000) {
+    this->nonce_ms_ = now;
+    this->nonces_[2] = this->nonces_[1];
+    this->nonces_[1] = this->nonces_[0];
+    this->nonces_[0] = std::max<uint32_t>(1, random_uint32());
+  }
+  // The stored frequency correction 30 s after boot, as on a master.
+  if (!this->cal_applied_ && now - this->boot_ms_ > 30000) {
+    this->cal_applied_ = true;
+    ESP_LOGI(TAG, "frequency correction %.1f kHz (%s)", this->cal_.corr / 1000,
+             this->cal_.ready ? "stored" : "not calibrated yet");
+    this->retune_(this->base_hz_ + this->cal_.corr);
+  }
+  if (this->master_seen_ms_ != 0 && now - this->master_seen_ms_ >= MASTER_LOST_MS) {
+    this->master_seen_ms_ = 0;  // latched: millis() wraps
+    ESP_LOGW(TAG, "node: no ping from the master for %u s", (unsigned) (MASTER_LOST_MS / 1000));
+  }
+  if (this->master_seen_ms_ == 0 && this->sock_.is_open() && (this->hello_ms_ == 0 || now - this->hello_ms_ >= 5000)) {
+    this->hello_ms_ = std::max<uint32_t>(1, now);
+    this->node_send_hello_(this->master_ip_cfg_, this->net_port_);  // 0: broadcast
+  }
+  std::string st;
+  if (this->radio_->is_failed())
+    st = "radio not working: check the CC1101 wiring";
+  else if (!this->sock_.is_open())
+    st = "node: waiting for the network";
+  else if (this->master_seen_ms_ == 0)
+    st = this->master_ip_cfg_ != 0 ? "node: master " + ip_text(this->master_ip_cfg_) + " not answering"
+                                   : std::string("node: looking for the master");
+  else if (!this->cal_applied_)
+    st = "node: starting (the frequency correction comes in 30 s after boot)";
+  else
+    st = "node of master " + ip_text(this->master_ip_);
+  if (st != this->last_status_) {
+    this->last_status_ = st;
+    ESP_LOGI(TAG, "status: %s", st.c_str());
+    if (this->status_sensor_ != nullptr)
+      this->status_sensor_->publish_state(st);
+  }
 }
 
 }  // namespace esphome::clevertouch_radio

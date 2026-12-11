@@ -61,12 +61,23 @@ uint16_t crc16(const std::vector<uint8_t> &d, size_t from, size_t to) {
   return c;
 }
 
+bool report_size_ok(size_t n) { return n == 36 || n == 39 || n == 34 || n == 37; }
+
+bool report_layout_ok(const std::vector<uint8_t> &p) {
+  return (p.size() == 36 || p.size() == 34) && p[10] == 0xdf && p[15] == 0x4b && p[18] == 0x8a && p[22] == 0xe1 &&
+         p[27] == 0xda;
+}
+
 int take_timer_tag(std::vector<uint8_t> &report) {
-  if (report.size() != 39 || report[10] != 0xdf || report[22] != 0x5b)
+  if ((report.size() != 39 && report.size() != 37) || report[10] != 0xdf || report[22] != 0x5b)
     return 0;
   int minutes = report[23] << 8 | report[24];
   report.erase(report.begin() + 22, report.begin() + 25);
   return minutes;
+}
+
+bool report_window_open(const std::vector<uint8_t> &report) {
+  return report.size() > 11 && report[10] == 0xdf && (report[11] & 0x0a) != 0;
 }
 
 // From the command byte on: tag + value, the tag's top 2 bits giving the value
@@ -355,6 +366,199 @@ bool override_expired(int start, int until, uint16_t now_minute) {
   if (elapsed >= MINUTES_A_WEEK - CLOCK_BACK && span < MINUTES_A_WEEK - CLOCK_BACK)
     return false;
   return elapsed >= span;
+}
+
+// ---------------------------------------------------------------------------
+// Several ESPs: SHA-256 (FIPS 180-4) and HMAC (RFC 2104), so that the same code
+// runs on the ESP and in the PC tests.
+
+static const uint32_t SHA_K[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+
+static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_block(uint32_t h[8], const uint8_t *b) {
+  uint32_t w[64];
+  for (int i = 0; i < 16; i++)
+    w[i] = (uint32_t) b[4 * i] << 24 | (uint32_t) b[4 * i + 1] << 16 | (uint32_t) b[4 * i + 2] << 8 | b[4 * i + 3];
+  for (int i = 16; i < 64; i++) {
+    uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+    uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  uint32_t a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+  for (int i = 0; i < 64; i++) {
+    uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA_K[i] + w[i];
+    uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c));
+    hh = g;
+    g = f;
+    f = e;
+    e = d + t1;
+    d = c;
+    c = bb;
+    bb = a;
+    a = t1 + t2;
+  }
+  h[0] += a;
+  h[1] += bb;
+  h[2] += c;
+  h[3] += d;
+  h[4] += e;
+  h[5] += f;
+  h[6] += g;
+  h[7] += hh;
+}
+
+void sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  size_t i = 0;
+  for (; i + 64 <= len; i += 64)
+    sha256_block(h, data + i);
+  uint8_t tail[128] = {0};
+  size_t rest = len - i;
+  memcpy(tail, data + i, rest);
+  tail[rest] = 0x80;
+  size_t blocks = rest + 9 <= 64 ? 1 : 2;
+  uint64_t bits = (uint64_t) len * 8;
+  for (int k = 0; k < 8; k++)
+    tail[blocks * 64 - 1 - k] = (uint8_t) (bits >> (8 * k));
+  for (size_t k = 0; k < blocks; k++)
+    sha256_block(h, tail + 64 * k);
+  for (int k = 0; k < 8; k++) {
+    out[4 * k] = h[k] >> 24;
+    out[4 * k + 1] = h[k] >> 16;
+    out[4 * k + 2] = h[k] >> 8;
+    out[4 * k + 3] = h[k];
+  }
+}
+
+void hmac_sha256(const std::string &key, const uint8_t *data, size_t len, uint8_t out[32]) {
+  uint8_t k[64] = {0};
+  if (key.size() > 64)
+    sha256((const uint8_t *) key.data(), key.size(), k);
+  else
+    memcpy(k, key.data(), key.size());
+  std::vector<uint8_t> inner(64 + len);
+  for (int i = 0; i < 64; i++)
+    inner[i] = k[i] ^ 0x36;
+  if (len > 0)
+    memcpy(inner.data() + 64, data, len);
+  uint8_t ih[32];
+  sha256(inner.data(), inner.size(), ih);
+  uint8_t outer[96];
+  for (int i = 0; i < 64; i++)
+    outer[i] = k[i] ^ 0x5c;
+  memcpy(outer + 64, ih, 32);
+  sha256(outer, sizeof(outer), out);
+}
+
+// ---------------------------------------------------------------------------
+// Several ESPs: messages
+
+static const size_t NET_HEAD = 16;  // "CT", version, type, sender, boot, seq
+static const size_t NET_TAG = 16;
+static const uint8_t NET_VERSION = 1;
+
+static void put32(std::vector<uint8_t> &v, uint32_t x) {
+  v.push_back(x >> 24);
+  v.push_back(x >> 16);
+  v.push_back(x >> 8);
+  v.push_back(x);
+}
+
+static uint32_t get32(const uint8_t *p) {
+  return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3];
+}
+
+std::vector<uint8_t> net_seal(const NetHeader &h, const std::vector<uint8_t> &body, const std::string &key) {
+  std::vector<uint8_t> m = {'C', 'T', NET_VERSION, h.type};
+  put32(m, h.sender);
+  put32(m, h.boot);
+  put32(m, h.seq);
+  m.insert(m.end(), body.begin(), body.end());
+  uint8_t tag[32];
+  hmac_sha256(key, m.data(), m.size(), tag);
+  m.insert(m.end(), tag, tag + NET_TAG);
+  return m;
+}
+
+bool net_open(const uint8_t *data, size_t len, const std::string &key, NetHeader &h, std::vector<uint8_t> &body) {
+  if (len < NET_HEAD + NET_TAG || data[0] != 'C' || data[1] != 'T' || data[2] != NET_VERSION)
+    return false;
+  uint8_t tag[32];
+  hmac_sha256(key, data, len - NET_TAG, tag);
+  uint8_t diff = 0;  // the same time whatever matches, so the tag can't be guessed byte by byte
+  for (size_t i = 0; i < NET_TAG; i++)
+    diff |= tag[i] ^ data[len - NET_TAG + i];
+  if (diff != 0)
+    return false;
+  h.type = data[3];
+  h.sender = get32(data + 4);
+  h.boot = get32(data + 8);
+  h.seq = get32(data + 12);
+  body.assign(data + NET_HEAD, data + len - NET_TAG);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Several ESPs: clock offset and radio choice
+
+void ClockSync::sample(uint32_t t0, uint32_t t1, uint32_t t2) {
+  uint32_t rtt = t2 - t0;
+  this->last_rtt_ = rtt;
+  if (rtt > 2000)
+    return;  // too slow to say anything
+  this->s_[this->next_] = {(int32_t) (t1 - t0) - (int32_t) (rtt / 2), rtt};
+  this->next_ = (this->next_ + 1) % 8;
+  if (this->n_ < 8)
+    this->n_++;
+}
+
+int32_t ClockSync::offset() const {
+  int best = 0;
+  for (int i = 1; i < this->n_; i++)
+    if (this->s_[i].rtt < this->s_[best].rtt)
+      best = i;
+  return this->s_[best].offset;
+}
+
+uint32_t ClockSync::best_rtt() const {
+  uint32_t r = UINT32_MAX;
+  for (int i = 0; i < this->n_; i++)
+    r = std::min(r, this->s_[i].rtt);
+  return this->n_ > 0 ? r : 0;
+}
+
+int pick_radio(int current, const float *rssi, const bool *usable, size_t n, float hysteresis_db) {
+  int best = -1;
+  for (size_t i = 0; i < n; i++)
+    if (usable[i] && (best < 0 || rssi[i] > rssi[best]))
+      best = (int) i;
+  if (best < 0)
+    return -1;
+  if (current >= 0 && (size_t) current < n && usable[current] && rssi[best] < rssi[current] + hysteresis_db)
+    return current;
+  return best;
+}
+
+uint32_t pref_key(uint16_t kind, const std::string &name) {
+  uint32_t h = 2166136261u;
+  auto add = [&h](const std::string &s) {
+    for (char c : s) {
+      h *= 16777619u;
+      h ^= (uint8_t) c;
+    }
+  };
+  add("clevertouch_radio/" + std::to_string(kind) + "/");
+  add(name);
+  return h;
 }
 
 }  // namespace esphome::clevertouch_radio

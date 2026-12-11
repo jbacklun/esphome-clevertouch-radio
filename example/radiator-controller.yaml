@@ -79,7 +79,7 @@ external_components:
   - source: github://jbacklun/esphome-clevertouch-radio
     components: [clevertouch_radio]
     # To stay on a tested release instead of the latest code:
-    # source: github://jbacklun/esphome-clevertouch-radio@v1.0.1
+    # source: github://jbacklun/esphome-clevertouch-radio@v1.1.0
 
 # The schedules need a clock. SNTP keeps working when Home Assistant is down
 # (the "homeassistant" time platform would not).
@@ -99,12 +99,14 @@ spi:
 # correction from the radiators' packets, applies it 30 s after boot and then
 # narrows the filter to the E3's 102 kHz. The correction is added to
 # "frequency"; change that only if pairing never hears the radiator (README:
-# "If the radiator never shows up").
+# "If the radiator never shows up"). 868.30 MHz is where the radiators are
+# (version 1.0's example had 868.35; an ESP calibrated with that keeps its
+# tuning when this changes).
 cc1101:
   id: radio
   cs_pin: GPIO5
   gdo0_pin: GPIO4
-  frequency: 868.35MHz
+  frequency: 868.30MHz
   modulation_type: GFSK
   symbol_rate: 38383
   fsk_deviation: 19kHz
@@ -198,7 +200,28 @@ clevertouch_radio:
   # missed_reports:
   #   disabled_by_default: true
 
+  # Optional "Poll radiators" button: every radiator reports at once, so its
+  # values are fresh (otherwise they report every 2.5-4 minutes by themselves).
+  # poll:
+  #   name: Poll radiators
+
+  # Poll a radiator that hasn't reported for this long, so its values are
+  # never older than that: 0s (off, the default) or 60s to 240s. Also settable
+  # as "Poll interval" in Home Assistant (kept until this value is changed).
+  # poll_interval: 60s
+
+  # Radio nodes: extra ESP32s with a CC1101 for radiators this one doesn't hear
+  # well (example/radio-node.yaml; README: "Large houses"). This ESP stays the
+  # master: it sends to each radiator via whichever radio hears it best. The
+  # same key on every node (in secrets.yaml: any text of 8 characters or more);
+  # also set "power_save_mode: none" under wifi: here and on the nodes.
+  # nodes:
+  #   key: !secret clevertouch_key
+
   # --- The radiators -------------------------------------------------------
+  # Leave out "radiators:" (or write "radiators: []") to only listen: nothing
+  # is transmitted then, and devices heard are logged and listed in
+  # "Unconfigured devices heard" (README: "Other devices: how to help").
   radiators:
     # A radiator paired to an E3: its Device ID is known.
     - name: Bedroom                   # name in the log, and the key of the radiator's
@@ -217,6 +240,12 @@ clevertouch_radio:
       comfort: 19
       eco: 16
       # away: 7                       # frost protection
+
+      # The boost preset in Home Assistant: this temperature for this long, then
+      # the mode before. Starting values of the "Boost temperature" and "Boost
+      # duration" numbers. Defaults: 22 and 60min (5min to 24h).
+      # boost: 23
+      # boost_time: 30min
 
       # The radiator is never sent a temperature outside these, from Home
       # Assistant, the schedule or anywhere else (off excepted). A change on the

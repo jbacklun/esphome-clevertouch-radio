@@ -1,6 +1,6 @@
 name: Build
 
-# Compiles the example config and the options test config, with the ESPHome
+# Compiles the example config and the test configs (options, listen-only, node), with the ESPHome
 # version it was tested with and with the latest one, on every push and once a
 # month, so a breaking ESPHome change shows up here before users run into it.
 on:
@@ -47,7 +47,7 @@ jobs:
       fail-fast: false
       matrix:
         esphome: ["2026.8.0", "latest"]
-        config: ["example", "options"]
+        config: ["example", "example_node", "options", "listen_only", "node"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -59,16 +59,17 @@ jobs:
       - name: Prepare
         run: |
           mkdir -p build
-          if [ "${{ matrix.config }}" = "example" ]; then
-            sed 's|  - source: github://jbacklun/esphome-clevertouch-radio|  - source:\n      type: local\n      path: ../components|' \
-              example/radiator-controller.yaml > build/config.yaml
-          else
-            cp tests/options.yaml build/config.yaml
-          fi
+          case "${{ matrix.config }}" in
+            example) src=example/radiator-controller.yaml ;;
+            example_node) src=example/radio-node.yaml ;;
+            *) src="tests/${{ matrix.config }}.yaml" ;;
+          esac
+          sed 's|  - source: github://jbacklun/esphome-clevertouch-radio|  - source:\n      type: local\n      path: ../components|' \
+            "$src" > build/config.yaml
           # The example is for ESPHome 2026.11 and later, where devices need a relation.
           if [ "${{ matrix.esphome }}" = "2026.8.0" ]; then sed -i '/^ *relation: via$/d' build/config.yaml; fi
           # Dummy values, only so that the config compiles.
-          printf 'wifi_ssid: "ci"\nwifi_password: "cipassword"\napi_key: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="\nap_password: "cipassword"\n' \
+          printf 'wifi_ssid: "ci"\nwifi_password: "cipassword"\napi_key: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="\nap_password: "cipassword"\nclevertouch_key: "ci-test-key-0123"\n' \
             > build/secrets.yaml
       - name: Compile
         run: esphome compile build/config.yaml

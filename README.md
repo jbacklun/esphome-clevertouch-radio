@@ -7,8 +7,8 @@ Home Assistant gets a climate entity, sensors and a week schedule per radiator,
 and the ESP keeps running the schedules on its own if Home Assistant or the
 network is down.
 
-> Not affiliated with or endorsed by Purmo Group, CleverTouch or any radiator
-> brand. Names are used only to say what this works with.
+> Not affiliated with or endorsed by Purmo Group, Watts, CleverTouch or any
+> radiator or heating brand. Names are used only to say what this works with.
 
 ## Status
 
@@ -93,6 +93,8 @@ clevertouch_radio:
       watts: 750            # the E3's "Power", or the radiator's label; for the energy sensor
       comfort: 19           # starting temperatures (default 21 / 17 / 7)
       eco: 16
+      # boost: 23               # the boost preset: temperature and how long (default 22, 60min)
+      # boost_time: 30min
       # schedule: "daily 07:00 eco 21:00 comfort"   # optional starting schedule; see Schedule
       # panels: 2               # double-panel radiator (energy figure only; see below)
       # min_temperature: 5      # the radiator is never sent anything outside these
@@ -180,10 +182,10 @@ sends one frame, which normally appears in the log and in "Unconfigured devices
 heard", and the ESP calibrates its frequency from it. Before that first
 calibration the ESP hears a radiator tens of kHz off, more the stronger its
 signal: in a test with the radiator close by, 116 kHz off was still heard.
-CC1101 modules are often tens of kHz off (the two tested here: 46 and 48 kHz),
-so first bring the ESP close to the radiator for pairing. If it still hears
-nothing, change `frequency:` in the `cc1101:` block, install, and try again:
-868.27, 868.42, 868.20, 868.50 MHz in turn. Once the radiator is heard,
+CC1101 modules are often tens of kHz off, so first bring the ESP close to the
+radiator for pairing. If it still hears nothing, change `frequency:` in the
+`cc1101:` block, install, and try again: 868.23, 868.37, 868.15, 868.45 MHz in
+turn. Once the radiator is heard,
 the calibration takes over, and the ESP stays where it found the radiators,
 also if `frequency:` is changed back later; the "Recalibrate frequency" button
 starts over from `frequency:`. With an E3 or radiators already paired this
@@ -206,8 +208,8 @@ same without touching the radiators.
   an E3 doesn't tell a deleted radiator anything either.
 
 **Controller ID.** You don't need to set one. The component answers each
-radiator as whatever ID it reports to, so radiators paired to an E3, or to an
-earlier ESP, keep working. For new pairings it uses `controller_id:` from the
+radiator as whatever ID it reports to (stored per radiator), so radiators
+paired to an E3, or to an earlier ESP, keep working. For new pairings it uses `controller_id:` from the
 YAML if set; else the ID learned from the first radiator report (stored in
 flash); else one made from the ESP's MAC address (`F14F` + the MAC's last two
 bytes, in the E3's range: radiators ignore a beacon from just any ID), stored
@@ -230,7 +232,9 @@ Per radiator:
 | Schedule status | what is in force: "eco 16.0 °C until 18:15", "override 16.5 °C until 18:15", "comfort (manual)" |
 | Front panel limit | 90 / 75 / 60 °C (100 / 70 / 55 % power) |
 | Comfort / Eco / Away temperature | the preset temperatures, settable without switching preset |
+| Boost temperature, Boost duration | the boost preset's temperature and how long it lasts (5 minutes to 24 hours), for the next boost |
 | Temperature offset | correction for the radiator's room sensor, −5…+5 °C in 0.1 °C steps (the E3's "offset"; taken over from an E3) |
+| Open window | on while the radiator's own open-window detection is on (below) |
 | Reporting | on while the radiator is heard; off after 20 minutes without a report |
 | Pairing | switch, to pair (or pair again) |
 | Sequential control | switch, double panels only (`panels: 2`): front panel first, back panel only as a boost 1 °C below the setpoint |
@@ -244,6 +248,7 @@ Climate modes and presets:
 | heat, preset eco | reduced | eco temperature |
 | heat, preset away | frost protection | away temperature |
 | auto | auto (comfort / reduced symbol) | from the schedule; the preset shows its level |
+| preset boost (in any mode) | timer | boost temperature, for the boost duration; then the mode before |
 
 In heat, changing the target changes the temperature of the preset in force,
 also on the radiator's buttons: 18 °C set on the radiator in reduced is the new
@@ -253,23 +258,41 @@ In auto, the schedule is followed:
 
 - **A temporary change**, until the schedule's next switch point (also over a
   reboot): a target temperature or preset comfort / eco set in Home Assistant.
-- **A timer on the radiator:** a temperature changed there in auto becomes a
-  timer with a time (1 hour to 44 days; "no" is no timer), and holds for that
-  long, also past switch points and over a reboot. It works in the other modes
-  too; afterwards the mode before the timer comes back. While it runs, Home
-  Assistant shows its temperature without a preset, and "Schedule status" shows
-  until when.
-- Selecting auto again, in Home Assistant or on the radiator, ends both early.
+- **Selecting auto again**, in Home Assistant or on the radiator, ends a
+  temporary change early.
 - **Leaves auto**, until auto is chosen again: mode off or heat or preset away
   in Home Assistant, and comfort, reduced, frost protection or off chosen on the
   radiator.
 
+**Boost.** Preset boost in Home Assistant heats to the "Boost temperature" for
+the "Boost duration", in any mode (also off and auto), also past switch points
+and over a reboot; afterwards the mode before comes back. It uses the
+radiator's own timer, so the radiator shows it too. A timer set on the
+radiator works the same way: a temperature changed there in auto becomes one,
+with a time chosen there (1 hour to 44 days; "no" is no timer). While either
+runs, the climate entity shows preset boost and its temperature, and "Schedule
+status" shows "boost 23.0 °C until 15:30". Changing the target temperature
+alone changes the running boost's temperature; any other change in Home
+Assistant (a mode or preset) or on the radiator ends it. The two boost
+numbers apply from the next boost.
+
 A mode chosen on the radiator uses that preset's temperature from Home
 Assistant, unless the temperature is changed there too.
 
-The settings live under each radiator device's Configuration: the preset
-temperatures, front panel limit, pairing, the week schedule and the
-temperature offset.
+**Open window.** The radiator has its own open-window detection: when the room
+cools quickly it goes to frost protection by itself, and ends that by itself
+later. Meanwhile "Open window" is on and "Radiator mode" shows frost
+protection; the climate entity keeps its mode and target temperature, with the
+action idle. The radiator acknowledges the ESP's answers but stays in frost
+protection until the detection ends, and then is back in the mode set on the
+ESP, so the ESP doesn't fight it (a change made meanwhile is taken then).
+The radiator doesn't say at once that it has started or ended a detection, so
+"Open window" follows with its next report, up to 4 minutes later (the "Poll
+radiators" button gets it sooner). The heating itself stops at once.
+
+The settings live under each radiator device's Configuration: the preset and
+boost temperatures, the boost duration, front panel limit, pairing, the week
+schedule and the temperature offset.
 
 <img src="docs/images/device_configuration_ha.jpg" width="40%" alt="A radiator's configuration in Home Assistant">
 
@@ -277,7 +300,9 @@ Controller entities: "Control radiators" (nothing is transmitted while it is
 off), "Controller status", "Controller ID", "Unconfigured devices heard"
 (radiators with their setpoint, other devices with the commands they send),
 frequency correction and recalibration, and diagnostics for running next to
-an E3 (shadow check, missed reports).
+an E3 (shadow check, missed reports), and "Poll interval" (below). Optional:
+a "Poll radiators" button (`poll:` in the YAML), which makes every radiator
+report at once.
 
 <img src="docs/images/control_radiators_off.jpg" width="45%" alt="Control radiators off: monitoring">
 <img src="docs/images/control_radiators_on.jpg" width="45%" alt="Control radiators on: controlling">
@@ -307,19 +332,87 @@ an E3 (shadow check, missed reports).
   then keep their last setpoint.
 - **Polls all radiators after boot**, so their values are in Home Assistant
   within about a minute instead of after their next own report (every 2.5-4 min).
+  The optional "Poll radiators" button does the same at any time (with
+  "Control radiators" on, no E3 heard, and from 30 s after boot).
+- **Poll interval** (off by default): with "Poll interval" set to 60–240 s
+  (or `poll_interval:` in the YAML), a radiator that hasn't reported for that
+  long is polled, so room temperature, power and "Open window" are never older
+  than that. Radiators report by themselves every 150–240 s, so only up to 4
+  minutes makes sense; 0 is off, and anything from 1 to 59 counts as 60. At
+  most one poll goes out every 4 seconds, which keeps
+  the polls under 0.5 % of the time on air whatever the number of radiators
+  (the 868 MHz band allows each transmitter 1 %); with 7 radiators at 60 s
+  that is one poll every ~9 s. In a simulation, 60 s brought the reports from
+  every ~190 s to every ~55 s.
 - **Calibrates its frequency** from radiators' packets and stores the
   correction (CC1101 modules' crystals are typically tens of kHz off), so that
   its transmissions are on the radiators' frequency. Any radiator it hears
   counts, also before the first pairing; an E3 or another ESP nearby doesn't.
   The correction is added to the `frequency:` of the `cc1101:` block (see "If
-  the radiator never shows up" above).
+  the radiator never shows up" above). The radiators are at 868.30 MHz, which
+  the example uses; version 1.0's example had 868.35 MHz, the E3's own setting
+  (see [docs/PROTOCOL.md](docs/PROTOCOL.md#radio-settings)). Either works, and
+  changing it doesn't move a calibrated ESP.
 
 ## Large houses: several ESPs
 
 ESP32 boards and CC1101 modules are cheap, so for a large house it's worth
 buying two or three of each. If one ESP doesn't reach every radiator well
 (watch each radiator's "Radio signal" and "Reporting"), put another one near
-the far radiators and split the radiators between them:
+the far radiators. There are two ways to use it.
+
+### Radio nodes (one master)
+
+The extra ESPs become **radio nodes** of the main one, the master. A node knows
+nothing about radiators: it forwards every packet it hears to the master over
+the home network, and transmits what the master tells it to. The master keeps
+everything else (the radiators, schedules, pairing and all the entities) and
+sends to each radiator via whichever radio hears it best, its own or a
+node's.
+
+- **Master:** your usual config, plus under `clevertouch_radio:`
+  `nodes:` with `key: !secret clevertouch_key`.
+- **Node:** [`example/radio-node.yaml`](example/radio-node.yaml): Wi-Fi, the
+  same `cc1101:` block, and `clevertouch_radio:` with `node:` and the same key.
+  No radiators. It finds the master by itself (UDP broadcast on port 52868), or
+  give it `master:` with the master's IP address (then the master needs a fixed
+  address: a static IP or a DHCP reservation). Up to 7 nodes, each with its own
+  `esphome: name:` (the master tells them apart by it), and one master per key
+  and port.
+- **The key** is any text of 8 characters or more, the same on every ESP. The
+  messages are signed with it (not encrypted), and a recorded message sent
+  again is refused, so nothing else on the network can make a node transmit or
+  feed the master packets. A message with another key is ignored, with a
+  warning in the log about once a minute.
+- **Wi-Fi power saving off** (`power_save_mode: none` under `wifi:`) on the
+  master and the nodes. A radiator expects its answer within a few hundred ms
+  of its report, and power saving can hold a message back by 100 ms or more.
+- **Which radio:** the one with the best average signal from that radiator. It
+  changes only when another one is 4 dB better, and a node that stops
+  answering is dropped within 20 s (its radiators then go via the next best
+  radio). A node that has just started is used from 30 s after its boot.
+  Each radio calibrates its own frequency from the radiators it hears.
+- **Timing:** each node stamps what it hears with its own clock; the master
+  learns every node's clock offset and round trip from its pings (every 5 s),
+  and has a node send an answer at the right moment in the node's own clock,
+  so the network delay doesn't shift it. No clock is ever set.
+- **Pairing** works through every radio: the beacon goes out from each in
+  turn, and the accept from the radio that heard the radiator best.
+- **In Home Assistant:** on the master "Nodes" (each node and its round trip,
+  "starting" or "not answering") and per radiator "Radio path" (the radio in use and the signals:
+  `radiator-node-1 -61 dBm (also this ESP -78)`). A node has "Controller
+  status" ("node of master 192.168.1.20"), "Frequency correction" and
+  "Recalibrate frequency".
+- **If the master fails,** its radiators keep their last setpoint until it is
+  back, as with one ESP. The nodes don't take over.
+- **Tested** in one house with one node (routing, answers via the node, the
+  node and the master each unplugged and restarted) and in a PC simulation of the real code. Pairing
+  through a node, several nodes, and nodes next to a running E3 have so far
+  only been simulated (the last one not even that).
+
+### Independent ESPs
+
+Or split the radiators between ESPs that don't know about each other:
 
 - **Each radiator goes in exactly one ESP's YAML.** Each ESP is its own device
   in Home Assistant and runs the schedules of its own radiators. An ESP ignores
@@ -334,8 +427,7 @@ the far radiators and split the radiators between them:
   radiator would each see the other as another controller and keep stepping
   back.
 
-Not tested with two ESPs yet. What this doesn't do (yet) is back each other
-up: if an ESP fails, its radiators keep their last setpoint until it's back.
+If an ESP fails, its radiators keep their last setpoint until it's back.
 
 ## Schedule
 
@@ -415,14 +507,17 @@ Under `clevertouch_radio:`
 
 | Option | Default | |
 |---|---|---|
-| `radiators` | required | the radiators, below (up to 32) |
+| `radiators` | none | the radiators, below (up to 32). Without any, the ESP only listens (see [Other devices](#other-devices-how-to-help)) |
 | `controller_id` | learned | controller ID for new pairings, 8 hex digits. Normally not needed (see Controller ID under [Later changes](#later-changes)) |
 | `listen_after_boot` | `5min` | how long to only listen after boot, so a running E3 is noticed before the ESP transmits. `0s` if there's no E3 |
 | `reply_delay` | `200ms` | delay before answering a report, at most `400ms`. The E3 answers after ~120 ms; a later answer lets the ESP hear an E3 and stay silent |
 | `control_radiators` | `DEFAULT_OFF` | "Control radiators" right after the very first flash, `DEFAULT_ON` or `DEFAULT_OFF`; afterwards the switch remembers its last state |
 | `ignore` | none | list of device IDs not to show in "Unconfigured devices heard" or log (e.g. another ESP's radiators) |
+| `poll_interval` | `0s` (off) | a radiator not heard for this long is polled: `0s`, or `60s` to `240s`. The starting value of "Poll interval"; a value set there is kept, until this one is changed (see [Behaviour](#behaviour)) |
 | `time_format` | `24h` | `24h` or `12h`: how times are shown in the schedule texts and "Schedule status" (both are always accepted as input) |
 | `temperature_unit` | `C` | `C` or `F`: the unit of the YAML temperatures, schedule texts, "Schedule status", temperature numbers and room sensor |
+| `nodes` | none | this ESP is the master of radio nodes: `key` (required, 8 characters or more, the same on every node), `port` (default `52868`). See [Radio nodes](#radio-nodes-one-master) |
+| `node` | none | this ESP is a radio node: `key`, `port` as on the master, and `master` (the master's IP address; only if broadcasts don't get through). No radiators then |
 | `cc1101_id`, `time_id` | automatic | only if the config has several `cc1101` / `time` components |
 
 Per radiator, under `radiators:`
@@ -434,6 +529,7 @@ Per radiator, under `radiators:`
 | `watts` | required | rated power, for the energy sensor (the E3's "Power", or the radiator's label) |
 | `panels` | `1` | `2` for a double-panel radiator (see [Double-panel radiators](#double-panel-radiators)) |
 | `comfort`, `eco`, `away` | `21`, `17`, `7` (°F: `70`, `63`, `45`) | starting preset temperatures; afterwards set in Home Assistant or on the radiator |
+| `boost`, `boost_time` | `22` (°F: `72`), `60min` | starting values of "Boost temperature" and "Boost duration" (5 minutes to 24 hours); afterwards set in Home Assistant |
 | `min_temperature`, `max_temperature` | `5`, `30` (°F: `41`, `86`) | the radiator is never sent a setpoint outside these (off excepted); a change on its buttons beyond them is pushed back |
 | `schedule` | none | optional starting week schedule (see [Schedule](#schedule)) |
 | `device_id` | none | an ESPHome sub-device (declared under `esphome: devices:`, from ESPHome 2026.11 on with `relation: via`), so the radiator gets its own Home Assistant device and area |
@@ -455,12 +551,18 @@ clevertouch_radio:
 
 - Controller: `control` (switch "Control radiators"), `status`,
   `controller_id_sensor`, `unassigned`, `frequency_correction`, `recalibrate`,
-  `shadow_matches`, `shadow_mismatches`, `missed_reports`.
+  `shadow_matches`, `shadow_mismatches`, `missed_reports`,
+  `poll_interval_number` ("Poll interval"), `nodes_status` (with `nodes:`),
+  and `poll` (the "Poll radiators" button: only created when
+  `poll:` is in the YAML, also with nothing under it). A node has only
+  `status`, `frequency_correction` and `recalibrate`.
 - Per radiator: `climate`, `room_temperature`, `heating_power`, `energy`,
-  `signal`, `reporting`, `radio_id_sensor`, `radiator_mode`, `schedule_status`,
-  `schedule_monday` ... `schedule_sunday`, `front_panel_limit`,
-  `comfort_temperature`, `eco_temperature`, `away_temperature`,
-  `temperature_offset`, `pairing`, `sequential_control` (with `panels: 2`).
+  `signal`, `reporting`, `open_window`, `radio_id_sensor`, `radiator_mode`,
+  `schedule_status`, `schedule_monday` ... `schedule_sunday`,
+  `front_panel_limit`, `comfort_temperature`, `eco_temperature`,
+  `away_temperature`, `boost_temperature`, `boost_duration`,
+  `temperature_offset`, `pairing`, `sequential_control` (with `panels: 2`),
+  `radio_path` (with `nodes:`).
 
 **"Control radiators" at start-up.** While this switch is off, the ESP only
 listens and never transmits. `control_radiators` sets the switch right after
@@ -472,36 +574,40 @@ it (`control: name: ...`), it starts once more from `control_radiators`.
 
 ## Other devices: how to help
 
-The Touch E3 can also be used with other kinds of devices, such as thermostats
-and receivers. **Watts Vision** thermostats use the same kind of frames (see
-[docs/PROTOCOL.md](docs/PROTOCOL.md#watts-vision)). This component doesn't
-control any of those yet. If you have one, a log is enough to start
+**Is my system compatible?** The component speaks one radio protocol: the one
+between a Touch E3 controller and its devices. The same controller is sold
+under several brands (Purmo, LVI, Radson, Finimetal, Vogel & Noot), and also
+as Watts' **Watts Vision** central unit BT-CT02; Watts' newer BT-CT03 works
+with the same Vision devices. If your devices pair with one of these, they use
+this protocol, and listening (below) shows them in "Unconfigured devices
+heard". Other 868 MHz systems use radio protocols this can't even receive;
+[rtl_433](https://github.com/merbanan/rtl_433) with an SDR dongle can tell you
+what yours is.
+
+**Only radiators are controlled so far.** For other devices (thermostats,
+receivers, Watts Vision devices; see
+[docs/PROTOCOL.md](docs/PROTOCOL.md#watts-vision)), a log is enough to start
 adding support:
 
-1. Install this with **"Control radiators" off**. It then only listens and
-   never transmits, so it can't disturb anything.
+1. Install it as a **listening device**: leave out `radiators:` (the ESP then
+   never transmits), or keep your radiators with "Control radiators" off. It
+   never transmits to a device that isn't configured as a radiator anyway.
 2. Keep the logger at its default level (`DEBUG`).
-3. With your E3 still running, change the device's settings from the E3 for a
-   few minutes (temperature, mode), and note what you did and when.
-4. Open an issue with "New device" and attach the log. Frames from unknown
-   devices are logged as `unknown device … : 45=0009 4b=02c0 …`, and
-   "Unconfigured devices heard" shows their IDs and commands.
-
-The component never transmits to a device that isn't configured as a radiator.
+3. With your controller (E3 or Watts central unit) running as usual, change
+   the device's settings for a few minutes, on the device itself and from the
+   controller or its app (temperature, mode), and note what you did and when.
+   If you can, pair a device to your controller while the ESP listens: that
+   shows its device type and how pairing works.
+4. Open an issue with "New device" and attach the log. Every packet is in it
+   (`rx …`), frames from unknown devices also as
+   `unknown device … : 8d=001101 8a=028403 …`, and "Unconfigured devices
+   heard" shows their IDs and commands.
 
 ## Not supported yet
 
-- Starting a timer from Home Assistant (one set on the radiator works).
-- The radiator's own open-window detection has no entity of its own. It keeps
-  working: the radiator goes to frost protection by itself when the room cools
-  quickly, acknowledges the ESP's answers but stays there (tested with a door
-  open for several minutes), and is later back in the mode set on the ESP.
-  Meanwhile the climate entity keeps its mode and target temperature with the
-  action idle, and "Radiator mode" shows frost protection.
+- Devices other than radiators (see above).
 - The E3's adaptive start (ITCS): do pre-heating in Home Assistant instead.
-- ESPs backing each other up, and the best ESP chosen per radiator
-  automatically (designed, see [docs/PROTOCOL.md](docs/PROTOCOL.md#several-nodes)).
-  Splitting the radiators between ESPs works now (see
+- A radio node taking over when the master fails (see
   [Large houses](#large-houses-several-esps)).
 
 ## Protocol
@@ -543,7 +649,7 @@ Tested with ESPHome 2026.8 and 2026.11 (ESP-IDF framework) and Home Assistant
 2026.11. From ESPHome 2026.11 on, the sub-devices under
 `esphome: devices:` need `relation: via`, which older versions don't know (see
 the example). To avoid surprises from later changes, pin a release:
-`source: github://jbacklun/esphome-clevertouch-radio@v1.0.1`.
+`source: github://jbacklun/esphome-clevertouch-radio@v1.1.0`.
 
 ## Licence
 

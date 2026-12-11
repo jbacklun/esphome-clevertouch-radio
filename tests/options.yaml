@@ -40,7 +40,7 @@ cc1101:
   id: radio
   cs_pin: GPIO5
   gdo0_pin: GPIO4
-  frequency: 868.35MHz
+  frequency: 868.35MHz   # 1.0's example value: still accepted
   modulation_type: GFSK
   symbol_rate: 38383
   fsk_deviation: 19kHz
@@ -70,6 +70,11 @@ clevertouch_radio:
     internal: true
   missed_reports:
     disabled_by_default: true
+  poll:
+  poll_interval: 90s
+  nodes:
+    key: ci-test-key-0123
+    port: 52900
   radiators:
     - name: Office
       radio_id: F1234567
@@ -78,6 +83,8 @@ clevertouch_radio:
       comfort: 71
       eco: 64
       away: 46
+      boost: 75
+      boost_time: 45min
       min_temperature: 46
       max_temperature: 77
       schedule: "mon-fri 6:30am/comfort 8:00am/eco 5:00pm/70 10:30pm/eco; sat,sun 08:00 comfort 23:00 eco"
