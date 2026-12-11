@@ -51,6 +51,8 @@ static const uint32_t NODE_ALIVE_MS = 20000;    // a node without a pong this lo
 static const uint32_t MASTER_LOST_MS = 15000;   // a node without a ping this long looks for the master
 static const uint32_t LINK_FRESH_MS = 1800000;  // a radio that hasn't heard a radiator for 30 min isn't its path
 static const uint32_t NODE_TX_STALE_MS = 1500;  // a node drops a frame that comes this late
+// A warning about the nodes' setup (two with one name, too many) again after 10 min.
+static const uint32_t NODE_WARN_AGAIN_MS = 600000;
 static const float LINK_HYSTERESIS_DB = 4.0f;
 static const uint16_t LAST_OLD_KIND = 0x5108;  // stored state that 1.0 had too, under other keys (open_pref)
 
@@ -2384,7 +2386,10 @@ void ClevertouchHub::master_message_(const NetHeader &h, const std::vector<uint8
     uint32_t k = this->node_index_(h.sender);
     if (k == 0) {
       if (this->nodes_.size() >= MAX_RADIOS - 1) {
-        ESP_LOGW(TAG, "node at %s ignored: at most %u nodes", ip_text(ip).c_str(), (unsigned) (MAX_RADIOS - 1));
+        if (this->full_warn_ms_ == 0 || now - this->full_warn_ms_ >= NODE_WARN_AGAIN_MS) {
+          this->full_warn_ms_ = std::max<uint32_t>(1, now);
+          ESP_LOGW(TAG, "node at %s ignored: at most %u nodes", ip_text(ip).c_str(), (unsigned) (MAX_RADIOS - 1));
+        }
         return;
       }
       NodeInfo fresh{};
@@ -2393,6 +2398,41 @@ void ClevertouchHub::master_message_(const NetHeader &h, const std::vector<uint8
       k = this->nodes_.size();
     }
     NodeInfo &n = this->nodes_[k - 1];
+    // The id is a hash of the node's name: while this node answers, another boot
+    // from another address (another ESP with the same name) is ignored, or the
+    // two would take turns as "restarted" and neither would work. One that really
+    // moved to another address is taken once the old one has been silent for
+    // NODE_ALIVE_MS (one that moved without a restart keeps its boot: at once).
+    bool alive = n.boot != 0 && n.last_pong_ms != 0 && now - n.last_pong_ms < NODE_ALIVE_MS;
+    if (alive && ip != n.ip && h.boot != n.boot) {
+      if (ip != n.other_ip) {
+        n.other_ip = ip;
+        n.other_t0 = 0;
+        n.other_after = false;
+        n.other_live = false;
+      }
+      n.other_ms = std::max<uint32_t>(1, now);
+      if (pong) {
+        // Its pong to our challenge: a second ESP with this name (a recorded
+        // message sent again from another address can't answer it).
+        if (recent && n.other_t0 != 0 && t0 == n.other_t0 && h.boot == n.other_boot) {
+          n.other_live = true;
+          if (n.other_after && (n.other_warn_ms == 0 || now - n.other_warn_ms >= 60000)) {
+            n.other_warn_ms = std::max<uint32_t>(1, now);
+            ESP_LOGW(TAG, "two nodes are named %s: %s is used, %s ignored; give each node its own name", n.name.c_str(),
+                     ip_text(n.ip).c_str(), ip_text(ip).c_str());
+          }
+        }
+      } else if (n.other_after && (n.other_t0 == 0 || now - n.other_t0 >= NODE_WARN_AGAIN_MS)) {
+        // Challenged only once this one has answered since (not one that
+        // restarted at a new address), and again every 10 min (with the warning).
+        n.other_boot = h.boot;
+        n.other_t0 = std::max<uint32_t>(1, now);
+        this->send_ping_(ip, port, h.boot, nonce, n.other_t0, 0xffff);
+      }
+      return;
+    }
+    bool was_usable = this->radio_usable_(k);
     uint32_t old_boot = n.boot;
     if (n.boot == 0 || h.boot != n.boot) {
       // A first contact or a new boot counts only through a pong to the ping
@@ -2403,6 +2443,10 @@ void ClevertouchHub::master_message_(const NetHeader &h, const std::vector<uint8
         n.pending_t0 = std::max<uint32_t>(1, now);
         this->send_ping_(ip, port, h.boot, nonce, n.pending_t0, 0xffff);
         return;
+      }
+      if (ip != n.ip) {
+        n.other_ip = 0;  // the one ignored before (if any) is this one now
+        n.other_ms = 0;
       }
       n.boot = h.boot;
       n.last_seq = h.seq;
@@ -2426,6 +2470,17 @@ void ClevertouchHub::master_message_(const NetHeader &h, const std::vector<uint8
       n.corr_khz = (int16_t) (b[12] << 8 | b[13]) / 10.0f;
       n.calibrated = b[14] & 0x01;
       n.tx_ready = b[14] & 0x02;
+      if (n.other_ms != 0)
+        n.other_after = true;
+      // A node that just became usable after its boot (it started after this
+      // ESP, or restarted): radiators not heard since this ESP's boot are polled
+      // again as after boot, also through it, instead of waiting for their own
+      // reports (up to 4 min). Once per boot of the node, not each time it comes
+      // back from a Wi-Fi gap.
+      if (!was_usable && this->radio_usable_(k) && n.polled_boot != n.boot) {
+        n.polled_boot = n.boot;
+        this->boot_poll_n_ = 0;
+      }
     } else {
       // It lost us: ping at once, the pong makes its radio usable again.
       this->send_ping_(n.ip, n.port, n.boot, n.nonce, std::max<uint32_t>(1, now), 0xffff);
@@ -2475,6 +2530,10 @@ void ClevertouchHub::master_tick_() {
     if (n.last_pong_ms != 0 && now - n.last_pong_ms >= NODE_ALIVE_MS) {
       n.last_pong_ms = 0;  // latched: millis() wraps
       ESP_LOGW(TAG, "node %s not answering; its radio isn't used", n.name.c_str());
+    }
+    if (n.other_ms != 0 && now - n.other_ms >= 30000) {
+      n.other_ip = 0;  // the other one with its name is gone (latched as above)
+      n.other_ms = 0;
     }
   }
   if (!this->sock_.is_open())
@@ -2626,6 +2685,16 @@ bool ClevertouchHub::radio_usable_(int radio) const {
   return n.tx_ready && n.sync.valid() && n.last_pong_ms != 0 && millis() - n.last_pong_ms < NODE_ALIVE_MS;
 }
 
+bool ClevertouchHub::name_clash_(int radio) const {
+  if (radio <= 0 || (size_t) radio > this->nodes_.size())
+    return false;
+  const NodeInfo &n = this->nodes_[radio - 1];
+  // The other one heard in the last 30 s (an ignored node says hello every 5 s),
+  // it answered our challenge, and this one answered after it appeared: two
+  // ESPs, not one that moved or an old message sent again.
+  return n.other_ms != 0 && n.other_live && n.other_after;
+}
+
 int ClevertouchHub::radio_for_(ClevertouchRadiator *r) {
   if (!this->net_master_ || r == nullptr)
     return 0;
@@ -2688,7 +2757,7 @@ void ClevertouchHub::publish_path_(ClevertouchRadiator *r) {
 void ClevertouchHub::publish_nodes_() {
   if (this->nodes_sensor_ == nullptr)
     return;
-  std::string s;
+  std::vector<std::string> items;
   for (size_t k = 1; k <= this->nodes_.size(); k++) {
     const NodeInfo &n = this->nodes_[k - 1];
     if (n.boot == 0)
@@ -2700,10 +2769,11 @@ void ClevertouchHub::publish_nodes_() {
       item += n.last_pong_ms != 0 && !n.tx_ready ? "starting" : "not answering";
     if (this->radio_usable_(k) && !n.calibrated)
       item += " (not calibrated yet)";
-    if (s.size() + item.size() + 2 > 255)
-      break;
-    s += (s.empty() ? "" : ", ") + item;
+    if (this->name_clash_(k))
+      item += " (name also used by " + ip_text(n.other_ip) + ")";
+    items.push_back(item);
   }
+  std::string s = join_fitting(items, 255);
   if (s.empty())
     s = "none yet";
   if (!this->nodes_sensor_->has_state() || this->nodes_sensor_->state != s)

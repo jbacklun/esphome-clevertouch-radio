@@ -561,4 +561,23 @@ uint32_t pref_key(uint16_t kind, const std::string &name) {
   return h;
 }
 
+std::string join_fitting(const std::vector<std::string> &items, size_t max_len) {
+  std::string s;
+  size_t shown = 0;
+  for (const auto &item : items) {
+    // Unless this is the last item: room left after it for ", +N more" (9 characters).
+    size_t need = s.size() + (s.empty() ? 0 : 2) + item.size() + (shown + 1 < items.size() ? 9 : 0);
+    if (need > max_len)
+      break;
+    s += (s.empty() ? "" : ", ") + item;
+    shown++;
+  }
+  if (shown < items.size()) {
+    std::string more = (s.empty() ? "+" : ", +") + std::to_string(items.size() - shown) + " more";
+    if (s.size() + more.size() <= max_len)
+      s += more;
+  }
+  return s;
+}
+
 }  // namespace esphome::clevertouch_radio

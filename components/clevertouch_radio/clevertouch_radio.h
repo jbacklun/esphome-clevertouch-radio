@@ -506,6 +506,7 @@ class ClevertouchHub : public Component, public cc1101::CC1101Listener {
   void note_links_(ClevertouchRadiator *r, const float *rssi);
   int radio_for_(ClevertouchRadiator *r);
   bool radio_usable_(int radio) const;
+  bool name_clash_(int radio) const;  // a node: another ESP uses its name too
   std::string radio_name_(int radio) const;
   void publish_path_(ClevertouchRadiator *r);
   void publish_nodes_();
@@ -637,9 +638,20 @@ class ClevertouchHub : public Component, public cc1101::CC1101Listener {
     uint32_t forwarded;     // packets
     float corr_khz;
     bool calibrated;
-    bool tx_ready;  // false in its first 30 s: it doesn't transmit yet
+    bool tx_ready;         // false in its first 30 s: it doesn't transmit yet
+    uint32_t polled_boot;  // the boot after which radiators were polled again
+    // Another address with the same name (the id is a hash of the name), ignored
+    // while this one answers. All cleared once it has been quiet for 30 s.
+    uint32_t other_ip;
+    uint32_t other_ms;  // last heard (0 = none)
+    uint32_t other_boot;
+    uint32_t other_t0;  // our last challenge to it
+    bool other_after;   // this one answered after the other appeared
+    bool other_live;    // the other answered our challenge: a second ESP
+    uint32_t other_warn_ms;
   };
   std::vector<NodeInfo> nodes_;
+  uint32_t full_warn_ms_{0};  // "at most 7 nodes", logged again after 10 min
   struct RxCopy {
     std::vector<uint8_t> p;
     uint32_t heard;

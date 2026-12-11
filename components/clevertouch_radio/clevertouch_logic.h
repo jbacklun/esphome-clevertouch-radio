@@ -156,4 +156,8 @@ int pick_radio(int current, const float *rssi, const bool *usable, size_t n, flo
 // (as before 1.1) made two radiators share keys.
 uint32_t pref_key(uint16_t kind, const std::string &name);
 
+// Items joined with ", " in at most max_len characters (a text sensor's state
+// is 255 at most): the ones that don't fit are counted as "+N more" at the end.
+std::string join_fitting(const std::vector<std::string> &items, size_t max_len);
+
 }  // namespace esphome::clevertouch_radio

@@ -377,8 +377,9 @@ node's.
   No radiators. It finds the master by itself (UDP broadcast on port 52868), or
   give it `master:` with the master's IP address (then the master needs a fixed
   address: a static IP or a DHCP reservation). Up to 7 nodes, each with its own
-  `esphome: name:` (the master tells them apart by it), and one master per key
-  and port.
+  `esphome: name:` (the master tells them apart by it; of two with the same
+  name, the one in use stays in use and the other is ignored, with a warning),
+  and one master per key and port.
 - **The key** is any text of 8 characters or more, the same on every ESP. The
   messages are signed with it (not encrypted), and a recorded message sent
   again is refused, so nothing else on the network can make a node transmit or
@@ -390,7 +391,9 @@ node's.
 - **Which radio:** the one with the best average signal from that radiator. It
   changes only when another one is 4 dB better, and a node that stops
   answering is dropped within 20 s (its radiators then go via the next best
-  radio). A node that has just started is used from 30 s after its boot.
+  radio). A node that has just started is used from 30 s after its boot;
+  radiators the master hasn't heard since its own boot are then polled again
+  (also through it).
   Each radio calibrates its own frequency from the radiators it hears.
 - **Timing:** each node stamps what it hears with its own clock; the master
   learns every node's clock offset and round trip from its pings (every 5 s),
@@ -406,9 +409,11 @@ node's.
 - **If the master fails,** its radiators keep their last setpoint until it is
   back, as with one ESP. The nodes don't take over.
 - **Tested** in one house with one node (routing, answers via the node, the
-  node and the master each unplugged and restarted) and in a PC simulation of the real code. Pairing
-  through a node, several nodes, and nodes next to a running E3 have so far
-  only been simulated (the last one not even that).
+  node and the master each unplugged and restarted) and in a PC simulation of
+  the real code, also with 2 and 7 nodes (routing, failover, restarts, power
+  cuts, pairing through the farthest node). Pairing through a node, several
+  nodes, and nodes next to a running E3 haven't been tried on hardware yet
+  (the last one not simulated either).
 
 ### Independent ESPs
 

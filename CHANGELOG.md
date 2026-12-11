@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **Two nodes with the same name** (`esphome: name:`, which the master tells
+  nodes apart by): the master now keeps using the one it has and ignores the
+  other (until the first stops answering for 20 s), with a warning in the log
+  every 10 min and "(name also used by <address>)" in "Nodes". Before, the
+  two took turns as "restarted" and neither worked well, while "Nodes" showed
+  one node as fine. The other one counts as a second ESP only once it answers
+  the master's challenge, so an old message sent again can't cause the
+  warning. A node that gets another address is still taken: at once if it
+  didn't restart, otherwise once the old address has been silent for 20 s.
+- **"node ... ignored: at most 7 nodes"** is logged once every 10 min instead
+  of with every message of the extra node (every few seconds).
+- **A node that starts after the master** (or restarts): radiators not heard
+  since the master's boot are polled again once it is ready, also through it
+  (once per boot of the node, not when it comes back from a Wi-Fi gap).
+  Before, a radiator only a node hears could wait for its own next report (up
+  to 4 min) when the master booted 20 s or more before the node.
+- **"Nodes"** ends with "+N more" when the nodes don't all fit in 255
+  characters (long names); before, the last ones were left out silently.
+
 ## 1.1.0 (2026-12-10)
 
 - **Boost preset.** Preset boost in Home Assistant heats to a temperature for

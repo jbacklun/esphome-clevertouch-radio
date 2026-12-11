@@ -392,6 +392,31 @@ static void test_pref_keys() {
   CHECK(pref_key(0x5101, "Hall") == 0xD784DC2Bu, "%08X", (unsigned) pref_key(0x5101, "Hall"));
 }
 
+// The "Nodes" sensor: what doesn't fit in 255 characters is counted, not cut.
+static void test_join_fitting() {
+  CHECK(join_fitting({}, 255).empty(), "nothing");
+  CHECK(join_fitting({"a: 12 ms", "b: 8 ms"}, 255) == "a: 12 ms, b: 8 ms", "%s",
+        join_fitting({"a: 12 ms", "b: 8 ms"}, 255).c_str());
+  CHECK(join_fitting({"a: 12 ms", "b: 8 ms"}, 17) == "a: 12 ms, b: 8 ms", "the last one needs no room after it");
+  // Seven nodes with 31-character names, each with its longest status.
+  std::vector<std::string> items;
+  for (int i = 1; i <= 7; i++)
+    items.push_back("radiator-node-upstairs-bedroom" + std::to_string(i) + ": 1234 ms (not calibrated yet)");
+  for (size_t max : {255u, 200u, 120u, 80u, 70u, 61u, 60u, 9u, 7u, 6u, 0u}) {
+    std::string s = join_fitting(items, max);
+    CHECK(s.size() <= max, "%zu > %zu: %s", s.size(), max, s.c_str());
+    size_t shown = 0, more = 0;
+    for (const auto &it : items)
+      shown += s.find(it) != std::string::npos;
+    size_t at = s.rfind('+');
+    if (at != std::string::npos)
+      more = std::stoul(s.substr(at + 1));
+    // Each one shown whole or counted (with room for at least "+7 more").
+    CHECK(shown + more == items.size() || max < 7, "max %zu: %zu shown + %zu more: %s", max, shown, more, s.c_str());
+  }
+  CHECK(join_fitting(items, 255).find(", +4 more") != std::string::npos, "%s", join_fitting(items, 255).c_str());
+}
+
 int main(int argc, char **argv) {
   test_schedule_cases(argc > 1 ? argv[1] : "tests/schedule_cases.txt");
   test_schedule_details();
@@ -402,6 +427,7 @@ int main(int argc, char **argv) {
   test_overrides();
   test_net();
   test_pref_keys();
+  test_join_fitting();
   printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed == 0 ? 0 : 1;
 }
