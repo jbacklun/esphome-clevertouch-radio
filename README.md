@@ -23,11 +23,18 @@ time, with the Touch E3 unplugged:
 - tested with Home Assistant stopped, across restarts of the ESP and after a
   short power cut. A Wi-Fi outage on its own has not been tested.
 
-The Touch E3 is sold under several brand names, for example Purmo, LVI, Radson,
-Finimetal and Vogel & Noot. Other radiators that pair with a Touch E3 should
-work the same way, but only Purmo Yali Digital has been tested. Reports are
-welcome. Double-panel radiators haven't been tested either (see
-[Double-panel radiators](#double-panel-radiators)).
+### Reported working
+
+- Purmo Yali Digital, single-panel
+- LVI / Finimetal Yali Parada Soft Heat 2.0
+
+Both have also been paired straight from the ESP, with no E3. The Touch E3 is
+sold under several brand names, for example Purmo, LVI, Radson, Finimetal and
+Vogel & Noot, and other radiators that pair with one should work the same way.
+Double-panel radiators haven't been tested yet (see
+[Double-panel radiators](#double-panel-radiators)). If it works with yours, or
+doesn't, say so in the [community thread](#questions-and-discussion) or open
+an issue.
 
 ### Double-panel radiators
 
@@ -655,6 +662,13 @@ Tested with ESPHome 2026.8 and 2026.11 (ESP-IDF framework) and Home Assistant
 `esphome: devices:` need `relation: via`, which older versions don't know (see
 the example). To avoid surprises from later changes, pin a release:
 `source: github://jbacklun/esphome-clevertouch-radio@v1.1.0`.
+
+## Questions and discussion
+
+Questions, experiences and reports of radiators that work:
+[the Home Assistant community thread](https://community.home-assistant.io/t/touch-e3-clevertouch-radiators-purmo-lvi-radson-local-868-mhz-control-with-esphome-cc1101-no-cloud/1036670).
+Bugs and logs of devices that aren't supported yet: a GitHub issue (see
+[Other devices: how to help](#other-devices-how-to-help)).
 
 ## Licence
 
