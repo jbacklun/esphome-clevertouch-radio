@@ -26,9 +26,10 @@ time, with the Touch E3 unplugged:
 ### Reported working
 
 - Purmo Yali Digital, single-panel
+- LVI Yali Digital
 - LVI / Finimetal Yali Parada Soft Heat 2.0
 
-Both have also been paired straight from the ESP, with no E3. The Touch E3 is
+All have also been paired straight from the ESP, with no E3. The Touch E3 is
 sold under several brand names, for example Purmo, LVI, Radson, Finimetal and
 Vogel & Noot, and other radiators that pair with one should work the same way.
 Double-panel radiators haven't been tested yet (see
@@ -59,7 +60,10 @@ setting is simply passed through unchanged.
 
 - An ESP32 board (ESP-IDF framework).
 - A **CC1101 module for 868 MHz** (many are sold in a 433 MHz version, which
-  looks the same; check the antenna and the listing).
+  looks the same; check the antenna and the listing). A 433 MHz module only
+  barely works: in one home, radiators within about 8 m came in at -86 to
+  -104 dBm. The CC1101's limit is about -104 dBm, and below about -95 dBm
+  expect lost packets; with 868 MHz modules -50 to -80 dBm is normal.
 - Wiring (module pins on most boards: VCC GND MOSI SCLK MISO GDO2 GDO0 CSN):
 
   | CC1101 | ESP32 |
@@ -415,12 +419,12 @@ node's.
   "Recalibrate frequency".
 - **If the master fails,** its radiators keep their last setpoint until it is
   back, as with one ESP. The nodes don't take over.
-- **Tested** in one house with one node (routing, answers via the node, the
-  node and the master each unplugged and restarted) and in a PC simulation of
-  the real code, also with 2 and 7 nodes (routing, failover, restarts, power
-  cuts, pairing through the farthest node). Pairing through a node, several
-  nodes, and nodes next to a running E3 haven't been tried on hardware yet
-  (the last one not simulated either).
+- **Tested** in two homes with one node each (routing, answers via the node; in
+  one of them also the node and the master each unplugged and restarted) and in
+  a PC simulation of the real code, also with 2 and 7 nodes (routing, failover,
+  restarts, power cuts, pairing through the farthest node). Pairing through a
+  node, several nodes, and nodes next to a running E3 haven't been tried on
+  hardware yet (the last one not simulated either).
 
 ### Independent ESPs
 
