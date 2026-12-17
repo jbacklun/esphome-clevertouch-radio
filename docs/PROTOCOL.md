@@ -118,7 +118,7 @@ Controller `45`:
 | `5b` | u16 | from the controller: minutes left of a running timer, else `00 78` = 120. From the radiator only in the report of a timer set on it (below): minutes chosen |
 | `8e` | 3 bytes | `00 00 84` to radiators. For Watts thermostats the first two bytes are the installer's setpoint range in whole °C and the low two bits of the third select the regulating sensor (0 room, 1 floor, 2 floor-limited, 3 air). To radiators, bit 6 of the third byte = adaptive start (ITCS) on (`c4`), bit 5 = pre-heating now (`e4`). Sending `84` is safe |
 | `45` (first tag of a `45` frame) | u16 BE | **room temperature offset in 0.1 °F**, set per radiator in the E3: signed (two's complement): +0.5 °C sent as `45 00 09` (0.9 °F), −0.5 °C as `45 ff f7`. The radiator's reported `4b` doesn't change; it presumably shifts its regulation. The E3's min/max temperature settings are not sent at all: they only limit the E3's own menu |
-| `0a` | u8 | `47` on all radiators seen here; meaning unknown. One user's radiators leave this tag out (reports of 34 bytes, 37 with a timer), the rest of the layout the same |
+| `0a` | u8 | `47` on all radiators seen here; meaning unknown. Some radiators leave this tag out, the rest of the layout the same: reports of 34 bytes (37 with a timer), and the `01` is then just `01 00` (14 bytes, length byte 0d) |
 | `3b` `4c` `cc` | — | zeros in every radiator capture. For Watts thermostats: `4c` = diagnostic code and warning flags, `cc` = two floor-limit temperatures |
 
 ### Modes
